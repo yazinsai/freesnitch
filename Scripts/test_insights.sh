@@ -42,8 +42,8 @@ struct InsightsHarness {
 
     static func observation(app: String, bundle: String?, path: String, host: String, ip: String,
                             at date: Date, port: Int = 443,
-                            bytesIn: Int64 = 100, bytesOut: Int64 = 50) -> FlowObservation {
-        let connection = Connection(pid: 501,
+                            bytesIn: Int64 = 100, bytesOut: Int64 = 50, pid: Int32 = 501) -> FlowObservation {
+        let connection = Connection(pid: pid,
                                     processName: app,
                                     processPath: path,
                                     processBundleId: bundle,
@@ -348,6 +348,47 @@ struct InsightsHarness {
                                        host: "", ip: segmentIP, at: Date())])
         equal(overview().rawObservationCount, 1, "nothing is recorded while the off switch is off")
         try! store.setRecordingEnabled(true)
+
+        // MARK: socket bytes reach the flows recorded with none
+        // Flows are recorded as they open, so they arrive with zero bytes and
+        // the helper adds nettop's per-socket counts afterwards.
+        let trafficIP = "198.51.100.77"
+        try! store.record([observation(app: "Traffic", bundle: "com.example.traffic", path: "/Applications/Traffic.app",
+                                       host: "", ip: trafficIP, at: Date(), bytesIn: 0, bytesOut: 0, pid: 4242)])
+        let matched = try! store.attributeTraffic([
+            InsightsStore.SocketTrafficDelta(pid: 4242, remoteIP: trafficIP, remotePort: 443, bytesIn: 7000, bytesOut: 300),
+            InsightsStore.SocketTrafficDelta(pid: 4242, remoteIP: trafficIP, remotePort: 443, bytesIn: 1000, bytesOut: 0),
+            InsightsStore.SocketTrafficDelta(pid: 9999, remoteIP: trafficIP, remotePort: 443, bytesIn: 5, bytesOut: 5),
+        ])
+        equal(matched, Set([0, 1]), "socket bytes match the flow with the same process and endpoint, and nothing else")
+        func trafficApp(sinceDays days: Double) -> InsightsAppSummary? {
+            let report = try! store.report(for: InsightsQuery(kind: .apps, since: Date().addingTimeInterval(-days * day), limit: 50))
+            return report.apps.first { $0.appIdentity == "com.example.traffic" }
+        }
+        equal(trafficApp(sinceDays: 1)?.bytesIn, 8000, "raw events carry the attributed bytes in")
+        equal(trafficApp(sinceDays: 1)?.bytesOut, 300, "raw events carry the attributed bytes out")
+        equal(trafficApp(sinceDays: 300)?.bytesIn, 8000, "daily rollups carry the same attributed bytes")
+
+        let attributor = InsightsTrafficAttributor(retryWindow: 60)
+        let socket = NetMonitor.SocketKey(pid: 4242, localPort: 50000, remoteIP: trafficIP, remotePort: 443)
+        let late = NetMonitor.SocketKey(pid: 4242, localPort: 50001, remoteIP: "198.51.100.78", remotePort: 443)
+        let t0 = Date()
+        attributor.ingest([socket: .init(bytesIn: 100, bytesOut: 10), late: .init(bytesIn: 5, bytesOut: 5)])
+        let first = attributor.deltas(now: t0)
+        equal(first.count, 2, "every socket with bytes is handed over")
+        attributor.settle(first, matched: Set(first.indices.filter { first[$0].key == socket }), now: t0)
+        attributor.ingest([socket: .init(bytesIn: 150, bytesOut: 10), late: .init(bytesIn: 9, bytesOut: 5)])
+        let second = attributor.deltas(now: t0.addingTimeInterval(10))
+        equal(second.first { $0.key == socket }?.bytesIn, 50, "an attributed socket hands over only what is new")
+        equal(second.first { $0.key == late }?.bytesIn, 9, "an unmatched socket is retried with everything it moved")
+        attributor.settle(second, matched: Set(second.indices.filter { second[$0].key == socket }),
+                          now: t0.addingTimeInterval(61))
+        attributor.ingest([socket: .init(bytesIn: 150, bytesOut: 10), late: .init(bytesIn: 20, bytesOut: 5)])
+        check(attributor.deltas(now: t0.addingTimeInterval(70)).isEmpty,
+              "an idle socket hands over nothing, and one unmatched past the retry window is dropped")
+        attributor.ingest([:])
+        attributor.settle([], matched: [], now: t0.addingTimeInterval(80))
+        equal(attributor.trackedSocketCount, 0, "closed sockets are forgotten")
 
         try? FileManager.default.removeItem(at: root)
         if failures > 0 {

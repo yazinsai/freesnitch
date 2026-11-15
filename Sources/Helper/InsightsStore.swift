@@ -57,6 +57,99 @@ final class InsightsStore: @unchecked Sendable {
         }
     }
 
+    /// Bytes that moved on one socket since they were last attributed.
+    struct SocketTrafficDelta: Hashable, Sendable {
+        let pid: Int32
+        let remoteIP: String
+        let remotePort: Int
+        let bytesIn: Int64
+        let bytesOut: Int64
+    }
+
+    /// Adds socket byte counts to the flow each socket belongs to.
+    ///
+    /// A flow is recorded when it opens, before any data has moved, so its
+    /// own byte counts are always zero. The helper's nettop sampling knows the
+    /// bytes per socket; this adds them to the newest recorded flow with the
+    /// same process and remote endpoint, and to that flow's daily rollup, so
+    /// raw and rolled-up ranges agree. Returns the indices of the deltas that
+    /// found a flow; the rest have not been recorded yet and can be retried.
+    func attributeTraffic(_ deltas: [SocketTrafficDelta]) throws -> Set<Int> {
+        guard !deltas.isEmpty else { return [] }
+        return try queue.sync {
+            guard try settingLocked("recording_enabled") != "0" else { return Set(deltas.indices) }
+            var matched = Set<Int>()
+            try executeLocked("BEGIN IMMEDIATE;")
+            do {
+                for (index, delta) in deltas.enumerated() {
+                    if try attributeLocked(delta) { matched.insert(index) }
+                }
+                try executeLocked("COMMIT;")
+                try verifyDatabaseFilesLocked()
+            } catch {
+                _ = try? executeLocked("ROLLBACK;")
+                throw error
+            }
+            return matched
+        }
+    }
+
+    private func attributeLocked(_ delta: SocketTrafficDelta) throws -> Bool {
+        guard delta.pid > 0, !delta.remoteIP.isEmpty, (1...65535).contains(delta.remotePort) else { return false }
+        // nettop writes a mapped IPv4 address plainly; the extension may not.
+        let ip = delta.remoteIP.lowercased()
+        let mapped = ip.contains(":") ? ip : "::ffff:" + ip
+        var found: (id: String, observedAt: Double, bundle: String?, path: String, host: String, ip: String)?
+        try queryLocked("""
+            SELECT id, observed_at, process_bundle_id, process_path, remote_host, remote_ip
+            FROM flow_observations
+            WHERE pid = ? AND remote_port = ? AND remote_ip IN (?, ?)
+            ORDER BY observed_at DESC LIMIT 1;
+            """, bind: { statement in
+                try self.bindInt(statement, index: 1, value: delta.pid)
+                try self.bindInt(statement, index: 2, value: Int32(delta.remotePort))
+                try self.bindText(statement, index: 3, value: ip)
+                try self.bindText(statement, index: 4, value: mapped)
+            }, row: { statement in
+                found = (self.columnText(statement, index: 0) ?? "",
+                         sqlite3_column_double(statement, 1),
+                         self.columnText(statement, index: 2),
+                         self.columnText(statement, index: 3) ?? "",
+                         self.columnText(statement, index: 4) ?? "",
+                         self.columnText(statement, index: 5) ?? "")
+            })
+        guard let found else { return false }
+        let bytesIn = max(0, delta.bytesIn), bytesOut = max(0, delta.bytesOut)
+        guard bytesIn > 0 || bytesOut > 0 else { return true }
+        try executeLocked("""
+            UPDATE flow_observations
+            SET bytes_in = COALESCE(bytes_in, 0) + ?, bytes_out = COALESCE(bytes_out, 0) + ?
+            WHERE id = ?;
+            """) { statement in
+                try self.bindInt64(statement, index: 1, value: bytesIn)
+                try self.bindInt64(statement, index: 2, value: bytesOut)
+                try self.bindText(statement, index: 3, value: found.id)
+            }
+        // The same identity and destination keys `rollupLocked` writes.
+        guard delta.remotePort != 53 else { return true }
+        let app = found.bundle?.isEmpty == false ? found.bundle! : found.path
+        let destination = PFHostValidator.kind(for: found.host) == .hostname ? found.host : found.ip
+        guard !app.isEmpty, !destination.isEmpty else { return true }
+        try executeLocked("""
+            UPDATE daily_rollups
+            SET bytes_in = bytes_in + ?, bytes_out = bytes_out + ?
+            WHERE app_identity = ? AND destination_key = ? AND utc_day = ?;
+            """) { statement in
+                try self.bindInt64(statement, index: 1, value: bytesIn)
+                try self.bindInt64(statement, index: 2, value: bytesOut)
+                try self.bindText(statement, index: 3, value: app)
+                try self.bindText(statement, index: 4, value: destination)
+                try self.bindText(statement, index: 5,
+                                  value: self.utcDay(for: Date(timeIntervalSince1970: found.observedAt)))
+            }
+        return true
+    }
+
     func recordDNSMappings(_ mappings: [DNSMapping]) throws {
         guard !mappings.isEmpty else { return }
         try queue.sync {
@@ -193,6 +286,7 @@ final class InsightsStore: @unchecked Sendable {
                 CREATE INDEX IF NOT EXISTS idx_insights_dns_expiry ON dns_mappings(expires_at);
                 CREATE INDEX IF NOT EXISTS idx_insights_dns_ip ON dns_mappings(ip);
                 CREATE INDEX IF NOT EXISTS idx_insights_destination ON flow_observations(remote_host, remote_ip);
+                CREATE INDEX IF NOT EXISTS idx_insights_socket ON flow_observations(pid, remote_port, remote_ip, observed_at);
                 CREATE TABLE IF NOT EXISTS versioned_rollups (
                     app_identity TEXT NOT NULL,
                     app_version TEXT NOT NULL,

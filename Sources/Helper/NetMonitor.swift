@@ -16,6 +16,8 @@ final class NetMonitor: @unchecked Sendable {
     var onConnections: (([Connection]) -> Void)?
     var onSample: ((TrafficSample) -> Void)?
     var onProcessUsage: (([ProcessUsage]) -> Void)?
+    /// Each nettop frame's cumulative bytes per open socket.
+    var onSocketBytes: (([SocketKey: (bytesIn: Int64, bytesOut: Int64)]) -> Void)?
 
     private var lastInterfaceTotals: [String: InterfaceTotals] = [:]
     private var lastTrafficUptime: TimeInterval = 0
@@ -278,6 +280,7 @@ final class NetMonitor: @unchecked Sendable {
         }
         socketBytes = sockets
         onProcessUsage?(usages)
+        onSocketBytes?(sockets)
     }
 
     /// nettop writes IPv4 endpoints as `addr:port` and IPv6 as `addr.port`.

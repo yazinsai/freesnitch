@@ -189,6 +189,12 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
     private let insightsContactRefreshLock = NSLock()
     private var insightsContactRefreshScheduled = false
     private static let insightsContactRefreshDelay: TimeInterval = 10
+    /// nettop's socket byte counts, added to the recorded flows they belong
+    /// to. Only touched on `insightsTrafficQueue`.
+    private let insightsTrafficQueue = DispatchQueue(label: "io.isaaclins.freesnitch.insights-traffic", qos: .utility)
+    private let insightsTraffic = InsightsTrafficAttributor()
+    private var insightsTrafficLastFlush = Date.distantPast
+    private static let insightsTrafficFlushInterval: TimeInterval = 10
     private let insightsDNSQueue = DispatchQueue(label: "io.isaaclins.freesnitch.insights-dns", qos: .utility)
     private let insightsDNSSlots = DispatchSemaphore(value: 256)
     /// Reads are answered off the XPC connection queue so a slow disk cannot
@@ -359,6 +365,10 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
                 }
             }
         }
+        netmon.onSocketBytes = { [weak self] sockets in
+            let totals = sockets.mapValues { InsightsTrafficAttributor.Totals(bytesIn: $0.bytesIn, bytesOut: $0.bytesOut) }
+            self?.insightsTrafficQueue.async { [weak self] in self?.ingestSocketBytes(totals) }
+        }
 
         listener.delegate = self
     }
@@ -439,6 +449,30 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
             do { try insights.recordDNSMappings(mappings) }
             catch { PSLog.error(PSLog.helper, "DNS mapping recording failed: \(error.localizedDescription)") }
         }
+    }
+
+    /// Flows are recorded as they open, before any data moves, so their byte
+    /// counts come from here. Writes are batched to one transaction every
+    /// `insightsTrafficFlushInterval`.
+    private func ingestSocketBytes(_ sockets: [NetMonitor.SocketKey: InsightsTrafficAttributor.Totals]) {
+        guard let insights else { return }
+        insightsTraffic.ingest(sockets)
+        let now = Date()
+        guard now.timeIntervalSince(insightsTrafficLastFlush) >= Self.insightsTrafficFlushInterval else { return }
+        insightsTrafficLastFlush = now
+        let deltas = insightsTraffic.deltas(now: now)
+        let matched: Set<Int>
+        do {
+            matched = try insights.attributeTraffic(deltas.map {
+                InsightsStore.SocketTrafficDelta(pid: $0.key.pid, remoteIP: $0.key.remoteIP,
+                                                 remotePort: $0.key.remotePort,
+                                                 bytesIn: $0.bytesIn, bytesOut: $0.bytesOut)
+            })
+        } catch {
+            PSLog.error(PSLog.helper, "Insights traffic attribution failed: \(error.localizedDescription)")
+            matched = []
+        }
+        insightsTraffic.settle(deltas, matched: matched, now: now)
     }
 
     private func enqueueObservations(_ observations: [FlowObservation],
