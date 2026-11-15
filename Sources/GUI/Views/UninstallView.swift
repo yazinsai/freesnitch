@@ -236,7 +236,7 @@ struct UninstallFlowSheet: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Deleted").font(.caption.bold())
             bullet("\(appPath), the app bundle including the helper and the extension binaries")
-            bullet("\(supportPath)/Insights, the recorded traffic observations")
+            bullet("\(supportPath)/Insights, the recorded traffic observations and data usage history")
             bullet("FreeSnitch's own files in your home folder: its group container, its application support folder and its preferences")
             if flow.removeDatabase {
                 bullet("\(databasePath), your rules, profiles and blocklists. This file can exceed 300 MB. It cannot be recovered.")

@@ -152,6 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "monitor": self.windowManager.showNetworkMonitor()
                 case "rules": self.windowManager.showRulesManager()
                 case "insights": self.windowManager.showInsights()
+                case "usage": self.windowManager.showUsage()
                 case "profiles": self.windowManager.showProfiles()
                 case "settings": self.windowManager.showSettings()
                 case "popover": self.menubar.showPopover()

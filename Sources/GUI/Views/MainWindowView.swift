@@ -10,6 +10,7 @@ enum MainPage: String, CaseIterable, Identifiable {
     case monitor
     case rules
     case insights
+    case usage
     case profiles
     case settings
 
@@ -20,6 +21,7 @@ enum MainPage: String, CaseIterable, Identifiable {
         case .monitor: return "Network Monitor"
         case .rules: return "Rules"
         case .insights: return "Insights"
+        case .usage: return "Data Usage"
         case .profiles: return "Profiles"
         case .settings: return "Settings"
         }
@@ -30,6 +32,7 @@ enum MainPage: String, CaseIterable, Identifiable {
         case .monitor: return "globe"
         case .rules: return "list.bullet.rectangle"
         case .insights: return "chart.bar"
+        case .usage: return "chart.pie"
         case .profiles: return "person.crop.circle"
         case .settings: return "gearshape"
         }
@@ -40,7 +43,7 @@ enum MainPage: String, CaseIterable, Identifiable {
     var supportsSearch: Bool {
         switch self {
         case .monitor, .rules: return true
-        case .insights, .profiles, .settings: return false
+        case .insights, .usage, .profiles, .settings: return false
         }
     }
 
@@ -48,7 +51,7 @@ enum MainPage: String, CaseIterable, Identifiable {
         switch self {
         case .monitor: return "Search apps and destinations"
         case .rules: return "Search rules"
-        case .insights, .profiles, .settings: return "Search"
+        case .insights, .usage, .profiles, .settings: return "Search"
         }
     }
 }
@@ -243,6 +246,8 @@ struct MainWindowView: View {
             RulesManagerView(systemExtension: systemExtension, window: model)
         case .insights:
             InsightsView(systemExtension: systemExtension)
+        case .usage:
+            UsageView(systemExtension: systemExtension)
         case .profiles:
             ProfilesSettingsView(profileClient: profileClient)
                 .padding(16)

@@ -167,6 +167,9 @@ A network is recognised by the MAC address of its default gateway. FreeSnitch ne
 
 Switching profiles affects new connections only. Verdicts are made in `handleNewFlow`, so replacing the active rule set cannot retroactively drop an established session such as SSH. Every switch is announced with the active and paused rule counts and an Undo, and the active profile is always visible in the menu bar.
 
+### Data Usage
+How much each app downloaded and uploaded over the last hour, 24 hours, 7 days, 30 days or 12 months, with arrows to step back through earlier periods. Stacked bars show when the data moved, a donut shows who moved it, and a sortable table gives the exact numbers. Click Total, Downloaded or Uploaded to switch every chart to that direction, and select an app anywhere to pick it out everywhere. Browser and Electron helper processes count toward their app, and Safari's networking service counts toward Safari. Traffic between apps on the Mac is not counted. With a VPN on, each byte is counted once, against the app that sent it, and the tunnel is listed separately. History stays on the Mac: minutes for 2 days, hours for 45 days, days for 400 days.
+
 ### Menubar Status Item
 Live up and down throughput when enabled, a five-minute traffic graph, a top-process list, a denied-count badge, and a one-click mode picker.
 

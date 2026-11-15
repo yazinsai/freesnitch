@@ -71,7 +71,7 @@ shoot() { # <window> <appearance>
 }
 
 for appearance in dark light; do
-  for window in monitor rules insights profiles alert popover; do
+  for window in monitor rules insights usage profiles alert popover; do
     shoot "$window" "$appearance"
   done
 done

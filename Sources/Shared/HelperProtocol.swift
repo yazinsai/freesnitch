@@ -89,6 +89,15 @@ import Foundation
     func getInsightsRecordingEnabled(reply: @escaping (Bool) -> Void)
     func setInsightsRecordingEnabled(_ enabled: Bool, reply: @escaping (Bool, String?) -> Void)
     func purgeInsights(reply: @escaping (Bool, String?) -> Void)
+
+    /// Bytes per app over time, for the Data Usage page. One bounded
+    /// `UsageQuery` in, one `UsageReport` out, or an error string, never both.
+    /// Optional because a helper from before this page does not answer it; the
+    /// page says so instead of drawing an empty chart.
+    @objc optional func queryUsage(request: Data, reply: @escaping (Data, String?) -> Void)
+    @objc optional func setUsageRecordingEnabled(_ enabled: Bool, reply: @escaping (Bool, String?) -> Void)
+    /// Deletes the usage history only. Insights history is a different file.
+    @objc optional func purgeUsage(reply: @escaping (Bool, String?) -> Void)
 }
 
 @objc public protocol HelperClientProtocol {

@@ -19,7 +19,7 @@ final class MenuActionTarget: NSObject {
 final class WindowManager {
     private let state: AppState
     private let systemExtension: SystemExtensionManager
-    /// One window, five pages. Retained rather than weak so closing it and
+    /// One window, one page per sidebar row. Retained rather than weak so closing it and
     /// re-opening from the menu bar returns to the page you left.
     private var mainWindow: NSWindow?
     private let mainModel: MainWindowModel
@@ -66,6 +66,8 @@ final class WindowManager {
     func showRulesManager() { show(.rules) }
 
     func showInsights() { show(.insights) }
+
+    func showUsage() { show(.usage) }
 
     func showProfiles() { show(.profiles) }
 

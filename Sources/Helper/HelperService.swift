@@ -164,6 +164,12 @@ final class DNSAskCoordinator: @unchecked Sendable {
 final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
     private let store: RuleStore
     private let insights: InsightsStore?
+    /// Bytes per app over time. Its own file beside the Insights store, so
+    /// either history can be deleted without the other.
+    private let usage: UsageStore?
+    private let usageMeter = UsageMeter()
+    private let usageQueryQueue = DispatchQueue(label: "io.isaaclins.freesnitch.usage-queries", qos: .userInitiated)
+    private let usageQuerySlots = DispatchSemaphore(value: 4)
     private let pf = PFManager()
     /// Profiles are helper-owned: the coordinator decides which profile is
     /// active and the service is the only door into it from outside.
@@ -226,6 +232,10 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
         self.insights = try? InsightsStore()
         if self.insights == nil {
             PSLog.error(PSLog.helper, "Insights store failed to open; observation recording is unavailable.")
+        }
+        self.usage = try? UsageStore()
+        if self.usage == nil {
+            PSLog.error(PSLog.helper, "Usage store failed to open; data usage is not recorded.")
         }
         // Opening the session first advances the epoch and makes the current
         // generation durable, so the policy state read below already carries
@@ -360,6 +370,15 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
             }
         }
 
+        usageMeter.onUsage = { [weak self] deltas, date in
+            self?.usage?.add(deltas, at: date)
+        }
+        usageMeter.onFlush = { [weak self] in
+            guard let usage = self?.usage else { return }
+            do { try usage.flush() }
+            catch { PSLog.error(PSLog.helper, "Usage flush failed: \(error.localizedDescription)") }
+        }
+
         listener.delegate = self
     }
 
@@ -368,6 +387,7 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
         do { try pf.clearLeftoverAnchor() } catch { recordPFError(error) }
         listener.resume()
         netmon.start()
+        if usage != nil { usageMeter.start() }
         startInsightsMaintenance()
         Task { await blocklists.refresh() }
         Task { await blocklists.refreshIPBlocklists() }
@@ -949,6 +969,8 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
     /// silently reconfigure the user's networking.
     func startMonitoring(reply: @escaping (Bool, String?) -> Void) {
         netmon.start()
+        // Idempotent: a meter that is already running keeps its baseline.
+        if usage != nil { usageMeter.start() }
         reply(true, nil)
     }
 
@@ -998,7 +1020,7 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
     }
 
     func stopMonitoring(reply: @escaping (Bool, String?) -> Void) {
-        dns.stop(); netmon.stop(); reply(true, nil)
+        dns.stop(); netmon.stop(); usageMeter.stop(); reply(true, nil)
     }
 
     func currentConnections(reply: @escaping (Data) -> Void) {
@@ -1456,6 +1478,70 @@ final class HelperService: NSObject, HelperProtocol, @unchecked Sendable {
                 PSLog.error(PSLog.helper, "Insights query failed: \(error.localizedDescription)")
                 reply(Data(), error.localizedDescription)
             }
+        }
+    }
+
+    /// Bounded like the Insights query, and answered off the XPC connection
+    /// queue for the same reason: that queue also carries policy calls.
+    func queryUsage(request: Data, reply: @escaping (Data, String?) -> Void) {
+        guard request.count <= UsageLimits.maxQueryRequestBytes else {
+            reply(Data(), "usage query exceeds the request byte limit")
+            return
+        }
+        guard let usage else {
+            reply(Data(), "the usage store is unavailable")
+            return
+        }
+        let query: UsageQuery
+        do {
+            query = try FreeSnitchWireCodec.decode(UsageQuery.self, from: request)
+            try query.validate(payloadBytes: request.count)
+        } catch {
+            reply(Data(), error.localizedDescription)
+            return
+        }
+        guard usageQuerySlots.wait(timeout: .now()) == .success else {
+            reply(Data(), "too many usage queries are already running; try again")
+            return
+        }
+        usageQueryQueue.async { [weak self] in
+            defer { self?.usageQuerySlots.signal() }
+            do {
+                let report = try usage.report(for: query)
+                let data = try FreeSnitchWireCodec.encode(report)
+                try report.validateBounds(payloadBytes: data.count)
+                reply(data, nil)
+            } catch {
+                PSLog.error(PSLog.helper, "Usage query failed: \(error.localizedDescription)")
+                reply(Data(), error.localizedDescription)
+            }
+        }
+    }
+
+    func setUsageRecordingEnabled(_ enabled: Bool, reply: @escaping (Bool, String?) -> Void) {
+        guard let usage else {
+            reply(false, "the usage store is unavailable")
+            return
+        }
+        do {
+            try usage.setRecordingEnabled(enabled)
+            reply(true, nil)
+        } catch {
+            reply(false, error.localizedDescription)
+        }
+    }
+
+    func purgeUsage(reply: @escaping (Bool, String?) -> Void) {
+        guard let usage else {
+            reply(false, "the usage store is unavailable")
+            return
+        }
+        do {
+            try usage.purge()
+            reply(true, nil)
+        } catch {
+            PSLog.error(PSLog.helper, "Usage purge failed: \(error.localizedDescription)")
+            reply(false, error.localizedDescription)
         }
     }
 

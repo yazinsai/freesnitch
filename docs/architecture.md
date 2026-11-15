@@ -91,6 +91,43 @@ pass out quick proto { tcp udp } to 1.1.1.1 port 443
 - The menubar speed and histogram come from the interfaces' exact 64-bit byte counters (`sysctl` `net.link.generic` `IFMIB_IFDATA`; `getifaddrs` and `NET_RT_IFLIST2` truncate them to 32 bits), read once a second. nettop block-buffers into a pipe, so its frames arrive in bursts and cannot time a rate (#156).
 - `lsof -i -n -P -F pcnT` is polled every 2 s. Output is parsed into `Connection` records with PID, process path, local/remote IP+port, and an inferred bundle ID (via Info.plist of the enclosing `.app`).
 
+## Data usage (`Helper/UsageMeter.swift`, `Helper/UsageStore.swift`)
+
+The Data Usage page needs bytes per app over time, which neither of the
+monitor's sources keeps: lsof has no byte counts, and the monitor's nettop
+reports live totals that disappear with the process.
+
+- A second, lighter nettop runs for the meter: `nettop -P -t external -x -L 0
+  -J bytes_in,bytes_out -s 5`. `-P` gives per-process totals only, and
+  `-t external` leaves out loopback, so a dev server talking to a browser tab
+  is not data usage. Its output goes to a pseudo-terminal, not a pipe: into a
+  pipe nettop block-buffers, and frames arrived minutes late in bursts.
+- nettop's numbers are cumulative per process, so `UsageCounterTracker` takes
+  the difference between frames. The first two frames are only a baseline,
+  because they carry the whole history of sockets that were already open. A
+  counter that goes down was restarted (a reused pid), and an implausible jump
+  is dropped rather than drawn.
+- `UsageAppResolver` gives each process's bytes to an app. A packet-tunnel or
+  app-proxy provider, read from its bundle's `NetworkExtension` or
+  `NSExtension` keys, is a tunnel. Anything inside an app bundle belongs to the
+  outermost bundle, so Chromium and Electron helpers count as their app. An
+  XPC service outside any app, such as WebKit's networking process, belongs to
+  the app responsible for it. Everything else is its own process, so `curl` run
+  from Terminal is `curl`, not Terminal.
+- `UsageStore` adds deltas up in memory and writes them every 30 seconds into
+  minute, local-hour and local-day buckets, kept for 2, 45 and 400 days. The
+  database is `/Library/Application Support/FreeSnitch/Insights/usage.sqlite`,
+  root-owned and 0600 like the Insights store beside it, so the uninstall that
+  removes that directory removes it too. It is a separate file, so deleting
+  one history never deletes the other.
+- Tunnels are reported but left out of the totals and the chart. With a VPN
+  on, the app's bytes cross the tunnel interface and the VPN's own process
+  sends them again over Wi-Fi, so counting both would double everything.
+- The GUI reads through the optional `queryUsage` XPC method: one bounded
+  `UsageQuery` in, one `UsageReport` out (`Shared/UsageModels.swift`).
+  `Scripts/test_usage.sh` checks the parser, the arithmetic, the attribution
+  rules and the store.
+
 ## Rule matching
 
 `RuleMatcher.decision(for:rules:defaultMode:)` walks enabled, unexpired rules in `priority DESC` order. First match wins. No match = fall back to active mode (`alert` → `.ask`, `silentAllow` → `.allow`, `silentDeny` → `.deny`).

@@ -872,6 +872,92 @@ final class HelperClient: NSObject, ObservableObject {
         }
     }
 
+    /// Bounded usage read, the same shape as the Insights one: encoded
+    /// through the shared codec, byte-capped both ways, given ten seconds.
+    func usageReport(_ query: UsageQuery,
+                     completion: @MainActor @escaping (UsageReport?, String?) -> Void) {
+        let lock = NSLock()
+        var finished = false
+        var timeoutWork: DispatchWorkItem?
+        let finish: (UsageReport?, String?) -> Void = { report, error in
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            lock.unlock()
+            timeoutWork?.cancel()
+            Task { @MainActor in completion(report, error) }
+        }
+        let work = DispatchWorkItem {
+            finish(nil, "The helper did not answer within 10 seconds.")
+        }
+        timeoutWork = work
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: work)
+
+        guard let data = try? FreeSnitchWireCodec.encode(query), data.count <= UsageLimits.maxQueryRequestBytes else {
+            finish(nil, "Could not encode the usage query within the transport limit.")
+            return
+        }
+        guard let proxy = connection?.remoteObjectProxyWithErrorHandler({ error in
+            finish(nil, "Could not read data usage: \(error.sentence)")
+        }) as? HelperProtocol else {
+            finish(nil, "The privileged helper is unavailable.")
+            return
+        }
+        guard proxy.queryUsage != nil else {
+            finish(nil, UsageClientMessage.helperTooOld)
+            return
+        }
+        proxy.queryUsage?(request: data, reply: { payload, message in
+            if let message, !message.isEmpty {
+                finish(nil, message)
+                return
+            }
+            guard !payload.isEmpty, payload.count <= UsageLimits.maxReportBytes else {
+                finish(nil, "The helper returned an empty or oversized usage report.")
+                return
+            }
+            do {
+                let report = try FreeSnitchWireCodec.decode(UsageReport.self, from: payload)
+                try report.validateBounds(payloadBytes: payload.count)
+                finish(report, nil)
+            } catch {
+                finish(nil, "The helper returned an unreadable usage report: \(error.sentence)")
+            }
+        })
+    }
+
+    func setUsageRecordingEnabled(_ enabled: Bool,
+                                  completion: @MainActor @escaping (Bool, String?) -> Void) {
+        guard let proxy = remote else {
+            completion(false, "The FreeSnitch helper is not connected.")
+            return
+        }
+        guard proxy.setUsageRecordingEnabled != nil else {
+            completion(false, UsageClientMessage.helperTooOld)
+            return
+        }
+        proxy.setUsageRecordingEnabled?(enabled) { ok, message in
+            Task { @MainActor in completion(ok, message) }
+        }
+    }
+
+    func purgeUsage(completion: @MainActor @escaping (Bool, String?) -> Void) {
+        guard let proxy = remote else {
+            completion(false, "The FreeSnitch helper is not connected.")
+            return
+        }
+        guard proxy.purgeUsage != nil else {
+            completion(false, UsageClientMessage.helperTooOld)
+            return
+        }
+        proxy.purgeUsage? { ok, message in
+            Task { @MainActor in completion(ok, message) }
+        }
+    }
+
     func addRule(_ rule: Rule) {
         addRule(rule) { _, _ in }
     }
@@ -1110,4 +1196,9 @@ final class HelperEventReceiver: NSObject, HelperClientProtocol {
             }
         }
     }
+}
+
+enum UsageClientMessage {
+    static let helperTooOld =
+        "The running helper is older than this app and does not record data usage. Run `\(AppConstants.helperKickstartCommand)`, then retry."
 }

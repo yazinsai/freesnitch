@@ -97,13 +97,14 @@ final class MenubarController {
     private func showContextMenu() {
         let menu = NSMenu()
         // Same numbering as the sidebar and the app menu, so this menu teaches
-        // the binding instead of contradicting it. All five pages are listed:
+        // the binding instead of contradicting it. Every page is listed:
         // leaving two of them out was how Profiles ended up unreachable from
         // the keyboard.
         menu.addItem(makeItem("Network Monitor", #selector(openMonitor), keyEq: "1", modifiers: [.command]))
         menu.addItem(makeItem("Rules", #selector(openRules), keyEq: "2", modifiers: [.command]))
         menu.addItem(makeItem("Insights", #selector(openInsights), keyEq: "3", modifiers: [.command]))
-        menu.addItem(makeItem("Profiles", #selector(openProfiles), keyEq: "4", modifiers: [.command]))
+        menu.addItem(makeItem("Data Usage", #selector(openUsage), keyEq: "4", modifiers: [.command]))
+        menu.addItem(makeItem("Profiles", #selector(openProfiles), keyEq: "5", modifiers: [.command]))
         // Settings keeps Command-comma as well: that one is a system-wide
         // convention and people press it wherever Settings happens to sit.
         menu.addItem(makeItem("Settings", #selector(openSettings), keyEq: ",", modifiers: [.command]))
@@ -139,6 +140,7 @@ final class MenubarController {
     @objc private func openMonitor() { windows.showNetworkMonitor() }
     @objc private func openRules() { windows.showRulesManager() }
     @objc private func openInsights() { windows.showInsights() }
+    @objc private func openUsage() { windows.showUsage() }
     @objc private func openProfiles() { windows.showProfiles() }
     @objc private func openSettings() { windows.showSettings() }
     @objc private func modeAlert() { state.setMode(.alert) }
