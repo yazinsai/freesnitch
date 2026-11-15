@@ -53,7 +53,7 @@ targets:
         CFBundleName: FreeSnitch
         CFBundleDisplayName: FreeSnitch
         CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "34"
+        CFBundleVersion: "35"
         LSMinimumSystemVersion: "13.0"
         LSUIElement: true
         NSHumanReadableCopyright: "© 2026 FreeSnitch contributors. MIT License."
@@ -167,7 +167,7 @@ targets:
         CFBundleName: FreeSnitchNetExt
         CFBundleDisplayName: FreeSnitch Network Extension
         CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "34"
+        CFBundleVersion: "35"
         CFBundlePackageType: SYSX
         LSMinimumSystemVersion: "13.0"
         NSSystemExtensionUsageDescription: "FreeSnitch filters per-app network connections."
