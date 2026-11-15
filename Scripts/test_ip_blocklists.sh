@@ -245,6 +245,22 @@ struct IPBlocklistHarness {
         checks.expect(allowIndex != nil && feedIndex != nil && allowIndex! < feedIndex!,
                       "the user's allow must come before the feed's block")
 
+        // Rules pf cannot express by design are left to the Network Extension
+        // without an error: an app-wide allow, and a hostname destination.
+        // A rule with nothing to match on and no app is still reported.
+        var leftReasons: [String] = []
+        let leftToExtension = pf.renderAnchor(rules: [
+            Rule(processBundleId: "com.brave.Browser", action: .allow, scope: .process),
+            Rule(processPath: "/usr/local/bin/node", action: .allow, scope: .process),
+            Rule(processBundleId: "com.hnc.Discord", remoteHost: "discord.com", action: .allow, scope: .domain),
+            Rule(remoteHost: "tracker.example", action: .deny, scope: .domain),
+            Rule(action: .allow, scope: .ip)
+        ]) { _, reason in leftReasons.append(reason) }
+        checks.expect(leftReasons == ["rule has no valid destination or destination port"],
+                      "only the rule with no app and nothing to match on is reported, got \(leftReasons)")
+        checks.expect(!leftToExtension.contains("pass out quick proto { tcp udp }\n"),
+                      "an app-wide allow must never become a bare pass for every app")
+
         // A user's deny can never take DHCP or DHCPv6 away, whatever the
         // direction (issue #186). The refusal is reported, not silent.
         var refusedPorts: [String] = []

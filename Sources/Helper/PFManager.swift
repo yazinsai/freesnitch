@@ -365,6 +365,14 @@ final class PFManager: @unchecked Sendable {
             onRejected?(r, reason)
             return nil
         }
+        // A rule pf cannot express by design is left to the Network
+        // Extension, which sees the process and resolves hostnames. That is
+        // not a fault, so it is logged quietly instead of being reported as
+        // an error on every anchor rewrite.
+        func leaveToExtension(_ reason: String) -> String? {
+            PSLog.debug(PSLog.pf, "PF rule \(r.id.uuidString) left to the Network Extension: \(reason)")
+            return nil
+        }
 
         var destination: String?
         if let rawIP = r.remoteIP, !rawIP.isEmpty {
@@ -372,7 +380,7 @@ final class PFManager: @unchecked Sendable {
                 return reject("invalid remoteIP '\(rawIP)': \(PFHostValidator.rejectionReason(for: rawIP))")
             }
             guard kind != .hostname else {
-                return reject("hostname destination '\(rawIP)' is enforced by the Network Extension filter layer when active and is not emitted to PF")
+                return leaveToExtension("hostname destination '\(rawIP)'")
             }
             destination = rawIP
         } else if let rawHost = r.remoteHost, !rawHost.isEmpty {
@@ -380,7 +388,7 @@ final class PFManager: @unchecked Sendable {
                 return reject("invalid remoteHost '\(rawHost)': \(PFHostValidator.rejectionReason(for: rawHost))")
             }
             guard kind != .hostname else {
-                return reject("hostname destination '\(rawHost)' is enforced by the Network Extension filter layer when active and is not emitted to PF")
+                return leaveToExtension("hostname destination '\(rawHost)'")
             }
             destination = rawHost
         }
@@ -394,6 +402,11 @@ final class PFManager: @unchecked Sendable {
         }
 
         guard destination != nil || port != nil else {
+            // "Allow this app anywhere" has nothing pf can match on: pf cannot
+            // tell processes apart, and a bare pass would cover every app.
+            if PFManager.namesAnApp(r) {
+                return leaveToExtension("app-wide rule with no destination or port")
+            }
             return reject("rule has no valid destination or destination port")
         }
 
