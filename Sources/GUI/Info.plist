@@ -19,33 +19,16 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>34</string>
+	<string>37</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-	</dict>
 	<key>NSHumanReadableCopyright</key>
 	<string>© 2026 FreeSnitch contributors. MIT License.</string>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>FreeSnitch shows your Mac on the connection map so you can see where your traffic goes.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
-	<key>SUAllowsAutomaticUpdates</key>
-	<false/>
-	<key>SUEnableAutomaticChecks</key>
-	<true/>
-	<key>SUFeedURL</key>
-	<string>https://isaaclins.com/freesnitch/appcast.xml</string>
-	<key>SUPublicEDKey</key>
-	<string>s19KDKXgrxZQgfYO2yymuly/OjXMOpCpwqsIvVebbfU=</string>
-	<key>SUScheduledCheckInterval</key>
-	<integer>86400</integer>
 </dict>
 </plist>

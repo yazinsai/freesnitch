@@ -1,9 +1,7 @@
 import Foundation
 import Darwin
 
-/// One process row of a nettop frame. nettop's numbers are cumulative: the
-/// bytes of every socket it has seen the process use since nettop started,
-/// including sockets that have since closed.
+/// One process header row from `nettop -t external -x -L 0 -J bytes_in,bytes_out`.
 struct UsageCounterSample: Hashable {
     let pid: Int32?
     let name: String
@@ -11,30 +9,62 @@ struct UsageCounterSample: Hashable {
     let bytesOut: Int64
 }
 
-/// Reads the CSV that `nettop -P -L 0 -J bytes_in,bytes_out` writes.
+/// One socket row underneath a process header in `nettop` output.
+struct UsageSocketSample: Hashable {
+    /// Raw socket descriptor (e.g. `"tcp4 10.2.0.2:62139<->13.248.212.111:443"`).
+    let descriptor: String
+    let remoteIP: String?
+    let remotePort: Int?
+    let bytesIn: Int64
+    let bytesOut: Int64
+}
+
+/// One process plus the socket rows emitted directly beneath it in a single nettop frame.
+struct UsageProcessFrame: Hashable {
+    let process: UsageCounterSample
+    var sockets: [UsageSocketSample]
+}
+
+enum UsageFrameLine: Equatable {
+    case header
+    case process(UsageCounterSample)
+    case socket(UsageSocketSample)
+}
+
+/// Parses CSV lines emitted by `nettop -t external -x -L 0 -J bytes_in,bytes_out`.
 enum UsageFrameParser {
-    /// Every frame starts with this header line.
+    private static let socketFamilies = ["tcp4 ", "tcp6 ", "udp4 ", "udp6 "]
+
     static func isHeader(_ line: String) -> Bool {
         line.hasPrefix(",bytes_in")
     }
 
-    /// `"Brave Browser H.846,47676580,1293273,"`. The name is truncated by
-    /// nettop to 15 characters and can contain spaces, dots and commas, so
-    /// the two numbers are taken from the end and everything before them is
-    /// the name and pid.
-    static func sample(from rawLine: String) -> UsageCounterSample? {
+    static func parseLine(_ rawLine: String) -> UsageFrameLine? {
         let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+        if isHeader(line) { return .header }
         var parts = line.split(separator: ",", omittingEmptySubsequences: false)
         if parts.last?.isEmpty == true { parts.removeLast() }
-        guard parts.count >= 3,
-              let bytesOut = Int64(parts[parts.count - 1]),
-              let bytesIn = Int64(parts[parts.count - 2]),
-              bytesIn >= 0, bytesOut >= 0 else { return nil }
+        guard parts.count >= 3 else { return nil }
         let identifier = parts[0..<(parts.count - 2)].joined(separator: ",")
         guard !identifier.isEmpty else { return nil }
-        // Socket rows only appear without -P, but they must never be read as
-        // a process called "tcp4 10.0.0.2:52034<->...".
-        for family in ["tcp4 ", "tcp6 ", "udp4 ", "udp6 "] where identifier.hasPrefix(family) { return nil }
+
+        for family in socketFamilies where identifier.hasPrefix(family) {
+            guard let bytesOut = Int64(parts[parts.count - 1]),
+                  let bytesIn = Int64(parts[parts.count - 2]),
+                  bytesIn >= 0, bytesOut >= 0 else { return nil }
+            let endpoint = parseRemoteEndpoint(identifier: identifier, family: family)
+            return .socket(UsageSocketSample(
+                descriptor: identifier,
+                remoteIP: endpoint?.ip,
+                remotePort: endpoint?.port,
+                bytesIn: bytesIn,
+                bytesOut: bytesOut
+            ))
+        }
+
+        guard let bytesOut = Int64(parts[parts.count - 1]),
+              let bytesIn = Int64(parts[parts.count - 2]),
+              bytesIn >= 0, bytesOut >= 0 else { return nil }
         var name = identifier
         var pid: Int32?
         if let dot = identifier.lastIndex(of: "."),
@@ -44,27 +74,84 @@ enum UsageFrameParser {
         }
         name = name.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return nil }
-        return UsageCounterSample(pid: pid, name: name, bytesIn: bytesIn, bytesOut: bytesOut)
+        return .process(UsageCounterSample(pid: pid, name: name, bytesIn: bytesIn, bytesOut: bytesOut))
+    }
+
+    /// Backwards-compatible helper for process-only parsing tests.
+    static func sample(from rawLine: String) -> UsageCounterSample? {
+        guard case .process(let sample) = parseLine(rawLine) else { return nil }
+        return sample
+    }
+
+    /// Extracts `(remoteIP, remotePort)` from `nettop` socket descriptors:
+    /// - `tcp4 10.2.0.2:62139<->13.248.212.111:443`
+    /// - `tcp6 fe80::104f:1894:6aa0:bcb%en0.49214<->fe80::1cf8:4713:d53a:7e8a%en0.49342`
+    /// - `udp4 *:5353<->*:*` -> `nil` (wildcard remote)
+    static func parseRemoteEndpoint(identifier: String, family: String) -> (ip: String, port: Int)? {
+        guard let arrow = identifier.range(of: "<->") else { return nil }
+        let remote = String(identifier[arrow.upperBound...]).trimmingCharacters(in: .whitespaces)
+        guard !remote.isEmpty, remote != "*:*", remote != "*.*" else { return nil }
+
+        let isIPv6 = family.hasPrefix("tcp6") || family.hasPrefix("udp6")
+        let hostPart: String
+        let portPart: String
+        if isIPv6 {
+            guard let dot = remote.lastIndex(of: ".") else { return nil }
+            hostPart = String(remote[..<dot])
+            portPart = String(remote[remote.index(after: dot)...])
+        } else {
+            guard let colon = remote.lastIndex(of: ":") else { return nil }
+            hostPart = String(remote[..<colon])
+            portPart = String(remote[remote.index(after: colon)...])
+        }
+
+        guard hostPart != "*", portPart != "*",
+              let port = Int(portPart), port >= 0, port <= 65535 else { return nil }
+        let clean = RecentHostNames.normalizeIP(hostPart)
+        guard !clean.isEmpty, let kind = PFHostValidator.kind(for: clean) else { return nil }
+        switch kind {
+        case .ip:
+            guard !RecentHostNames.namesNothing(clean) else { return nil }
+            return (clean, port)
+        case .hostname:
+            return (RecentHostNames.normalizeHost(clean), port)
+        case .cidr:
+            return nil
+        }
     }
 }
 
-/// Turns nettop's cumulative counters into the bytes moved since the last
-/// frame.
+/// Turns nettop's cumulative per-process and per-socket counters into bounded,
+/// conservation-preserving byte deltas.
 ///
-/// The first frames only set the baseline: their counters include every
-/// byte of every socket that was already open when nettop started, which for
-/// a long-lived connection can be days of traffic, and counting them would
-/// put a spike in the chart every time the helper restarts.
+/// Conservation invariant: for every process in a frame, the sum of its
+/// emitted endpoint deltas (including the optional residual `remoteIP == nil`
+/// bucket for closed short-lived sockets or unconnected UDP) equals its
+/// process-level delta. Late-appearing existing sockets can never create a
+/// phantom spike larger than the process delta.
 struct UsageCounterTracker {
-    struct Key: Hashable {
+    struct ProcessKey: Hashable {
         let pid: Int32?
         let name: String
     }
 
-    struct Delta: Hashable {
+    struct SocketKey: Hashable {
+        let process: ProcessKey
+        let descriptor: String
+    }
+
+    struct EndpointDelta: Hashable {
+        let remoteIP: String?
+        let remotePort: Int?
+        let bytesIn: Int64
+        let bytesOut: Int64
+    }
+
+    struct ProcessDelta: Hashable {
         let sample: UsageCounterSample
         let bytesIn: Int64
         let bytesOut: Int64
+        let endpoints: [EndpointDelta]
     }
 
     private struct Entry {
@@ -73,62 +160,103 @@ struct UsageCounterTracker {
         var lastSeen: TimeInterval
     }
 
-    /// nettop can list a process a frame late, with a counter that already
-    /// carries history. Two frames of baseline absorb that.
     static let warmupFrames = 2
-    /// A process that drops out of the frames and comes back keeps counting
-    /// from where it was, rather than having its whole counter counted again.
     static let forgetAfter: TimeInterval = 10 * 60
-    /// About 24 Gbit/s. A delta above this per elapsed second is a counter
-    /// glitch rather than traffic, and is dropped instead of drawn.
     static let maximumPlausibleBytesPerSecond: Double = 3_000_000_000
 
-    private var entries: [Key: Entry] = [:]
+    private var processEntries: [ProcessKey: Entry] = [:]
+    private var socketEntries: [SocketKey: Entry] = [:]
     private var frames = 0
     private var lastFrameAt: TimeInterval?
 
     var isWarm: Bool { frames > Self.warmupFrames }
 
     mutating func reset() {
-        entries = [:]
+        processEntries = [:]
+        socketEntries = [:]
         frames = 0
         lastFrameAt = nil
     }
 
-    /// `now` is a monotonic clock reading, used only for elapsed time.
-    mutating func ingest(_ samples: [UsageCounterSample], at now: TimeInterval) -> [Delta] {
+    mutating func ingest(_ processFrames: [UsageProcessFrame], at now: TimeInterval) -> (elapsed: TimeInterval, deltas: [ProcessDelta]) {
         frames += 1
-        let elapsed = lastFrameAt.map { max(now - $0, 1) } ?? 1
+        let elapsed = lastFrameAt.map { max(now - $0, 0.5) } ?? Double(UsageMeter.sampleInterval)
         lastFrameAt = now
         let counting = frames > Self.warmupFrames
         let cap = Int64(min(Self.maximumPlausibleBytesPerSecond * (elapsed + 1), Double(Int64.max / 4)))
 
-        var deltas: [Delta] = []
-        var seen = Set<Key>()
-        for sample in samples {
-            let key = Key(pid: sample.pid, name: sample.name)
-            guard seen.insert(key).inserted else { continue }
-            let previous = entries[key]
-            entries[key] = Entry(bytesIn: sample.bytesIn, bytesOut: sample.bytesOut, lastSeen: now)
+        var deltas: [ProcessDelta] = []
+        var seenProcesses = Set<ProcessKey>()
+
+        for frame in processFrames {
+            let sample = frame.process
+            let pKey = ProcessKey(pid: sample.pid, name: sample.name)
+            guard seenProcesses.insert(pKey).inserted else { continue }
+
+            let prevProc = processEntries[pKey]
+            processEntries[pKey] = Entry(bytesIn: sample.bytesIn, bytesOut: sample.bytesOut, lastSeen: now)
+
+            var rawSocketDeltas: [(remoteIP: String, remotePort: Int?, bytesIn: Int64, bytesOut: Int64)] = []
+            var seenSockets = Set<String>()
+            for sock in frame.sockets {
+                guard seenSockets.insert(sock.descriptor).inserted else { continue }
+                let sKey = SocketKey(process: pKey, descriptor: sock.descriptor)
+                let prevSock = socketEntries[sKey]
+                socketEntries[sKey] = Entry(bytesIn: sock.bytesIn, bytesOut: sock.bytesOut, lastSeen: now)
+                guard counting, let remoteIP = sock.remoteIP else { continue }
+                let dIn = prevSock.map { sock.bytesIn >= $0.bytesIn ? sock.bytesIn - $0.bytesIn : sock.bytesIn } ?? sock.bytesIn
+                let dOut = prevSock.map { sock.bytesOut >= $0.bytesOut ? sock.bytesOut - $0.bytesOut : sock.bytesOut } ?? sock.bytesOut
+                guard dIn <= cap, dOut <= cap, dIn > 0 || dOut > 0 else { continue }
+                rawSocketDeltas.append((remoteIP, sock.remotePort, dIn, dOut))
+            }
+
             guard counting else { continue }
-            // A counter that went down was started again, for a reused pid
-            // or by nettop itself, so what it holds now is new.
-            let bytesIn = previous.map { sample.bytesIn >= $0.bytesIn ? sample.bytesIn - $0.bytesIn : sample.bytesIn }
-                ?? sample.bytesIn
-            let bytesOut = previous.map { sample.bytesOut >= $0.bytesOut ? sample.bytesOut - $0.bytesOut : sample.bytesOut }
-                ?? sample.bytesOut
-            guard bytesIn <= cap, bytesOut <= cap else { continue }
-            guard bytesIn > 0 || bytesOut > 0 else { continue }
-            deltas.append(Delta(sample: sample, bytesIn: bytesIn, bytesOut: bytesOut))
+
+            let procIn = prevProc.map { sample.bytesIn >= $0.bytesIn ? sample.bytesIn - $0.bytesIn : sample.bytesIn } ?? sample.bytesIn
+            let procOut = prevProc.map { sample.bytesOut >= $0.bytesOut ? sample.bytesOut - $0.bytesOut : sample.bytesOut } ?? sample.bytesOut
+            guard procIn <= cap, procOut <= cap, procIn > 0 || procOut > 0 else { continue }
+
+            // Aggregate per (remoteIP, remotePort) and clamp to procIn / procOut
+            // so a late-appearing existing socket can never exceed process totals.
+            struct IPPort: Hashable { let ip: String; let port: Int? }
+            var grouped: [IPPort: (bytesIn: Int64, bytesOut: Int64)] = [:]
+            for item in rawSocketDeltas {
+                let k = IPPort(ip: item.remoteIP, port: item.remotePort)
+                let cur = grouped[k] ?? (0, 0)
+                grouped[k] = (cur.bytesIn &+ item.bytesIn, cur.bytesOut &+ item.bytesOut)
+            }
+
+            var remainingIn = procIn
+            var remainingOut = procOut
+            var endpoints: [EndpointDelta] = []
+            // Stable order: largest socket deltas first so clamping preserves active sockets.
+            let ordered = grouped.sorted {
+                ($0.value.bytesIn &+ $0.value.bytesOut, $0.key.ip) > ($1.value.bytesIn &+ $1.value.bytesOut, $1.key.ip)
+            }
+            for (k, v) in ordered {
+                let takeIn = min(v.bytesIn, remainingIn)
+                let takeOut = min(v.bytesOut, remainingOut)
+                guard takeIn > 0 || takeOut > 0 else { continue }
+                remainingIn -= takeIn
+                remainingOut -= takeOut
+                endpoints.append(EndpointDelta(remoteIP: k.ip, remotePort: k.port, bytesIn: takeIn, bytesOut: takeOut))
+            }
+
+            if remainingIn > 0 || remainingOut > 0 {
+                endpoints.append(EndpointDelta(remoteIP: nil, remotePort: nil, bytesIn: remainingIn, bytesOut: remainingOut))
+            }
+
+            deltas.append(ProcessDelta(sample: sample, bytesIn: procIn, bytesOut: procOut, endpoints: endpoints))
         }
-        if frames % 12 == 0 {
-            entries = entries.filter { now - $0.value.lastSeen <= Self.forgetAfter }
+
+        if frames % 30 == 0 {
+            processEntries = processEntries.filter { now - $0.value.lastSeen <= Self.forgetAfter }
+            socketEntries = socketEntries.filter { now - $0.value.lastSeen <= Self.forgetAfter }
         }
-        return deltas
+        return (elapsed, deltas)
     }
 }
 
-/// Who a row of usage belongs to.
 struct UsageAppIdentity: Hashable, Sendable {
     let key: String
     let displayName: String
@@ -137,31 +265,19 @@ struct UsageAppIdentity: Hashable, Sendable {
     let kind: UsageAppKind
 }
 
-struct UsageDelta: Sendable {
+struct UsageHostDelta: Sendable, Hashable {
     let identity: UsageAppIdentity
+    let host: String
     let bytesIn: Int64
     let bytesOut: Int64
 }
 
-/// Decides which app a process's bytes belong to.
-///
-/// People think in apps, and apps are many processes. Chromium browsers move
-/// their bytes in a "Helper" app nested inside the browser, Electron apps in
-/// theirs, Safari in a WebKit networking service that lives in a system
-/// framework rather than in Safari. So:
-///
-/// 1. A VPN or proxy provider is a tunnel, kept apart from everything else.
-/// 2. Anything inside an app bundle belongs to the outermost app bundle.
-/// 3. An XPC service outside any app belongs to the app that launched it.
-/// 4. Anything else is a process of its own, named after its executable.
-///
-/// Command line tools are deliberately not given to the terminal that ran
-/// them: `brew upgrade` is not Terminal using the network.
+/// Resolves a process to its owning app bundle, folding helper apps and XPC
+/// services into their parent app and classifying VPN/proxy providers as `.tunnel`.
 final class UsageAppResolver {
     struct BundleInfo: Equatable {
         var identifier: String?
         var displayName: String?
-        /// Network extension provider types, or the app extension point.
         var networkProviders: [String] = []
 
         var isTunnelProvider: Bool {
@@ -173,15 +289,12 @@ final class UsageAppResolver {
     var responsiblePID: (Int32) -> Int32? = UsageAppResolver.systemResponsiblePID
     var readBundle: (String) -> BundleInfo? = UsageAppResolver.systemBundleInfo
 
-    private var byProcess: [UsageCounterTracker.Key: UsageAppIdentity] = [:]
-    /// The last identity each nettop name resolved to. A short-lived process
-    /// is often gone by the time its frame arrives, and then this is the only
-    /// way to name it the same way as last time.
+    private var byProcess: [UsageCounterTracker.ProcessKey: UsageAppIdentity] = [:]
     private var byName: [String: UsageAppIdentity] = [:]
     private var bundles: [String: BundleInfo?] = [:]
 
     func identity(for sample: UsageCounterSample) -> UsageAppIdentity {
-        let key = UsageCounterTracker.Key(pid: sample.pid, name: sample.name)
+        let key = UsageCounterTracker.ProcessKey(pid: sample.pid, name: sample.name)
         if let known = byProcess[key] { return known }
         if byProcess.count > 4096 { byProcess.removeAll(keepingCapacity: true) }
         if byName.count > 4096 { byName.removeAll(keepingCapacity: true) }
@@ -231,8 +344,6 @@ final class UsageAppResolver {
     private func appIdentity(containing path: String) -> UsageAppIdentity? {
         guard let range = path.range(of: ".app/") else { return nil }
         let inside = path[range.upperBound...]
-        // Xcode ships git, clang and the rest of the command line tools
-        // inside its bundle. Those are the tools, not Xcode.
         if inside.hasPrefix("Contents/Developer/") { return nil }
         let bundlePath = String(path[..<range.upperBound].dropLast())
         let info = bundle(bundlePath)
@@ -253,8 +364,6 @@ final class UsageAppResolver {
         return info
     }
 
-    // MARK: System lookups
-
     static func systemExecutablePath(_ pid: Int32) -> String? {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
@@ -263,9 +372,6 @@ final class UsageAppResolver {
 
     private typealias ResponsibilityFunction = @convention(c) (pid_t) -> pid_t
 
-    /// The process macOS holds responsible for another, which for an XPC
-    /// service is the app that asked for it. It is not public API, so it is
-    /// looked up at run time and its absence only costs the XPC rule.
     private static let responsibility: ResponsibilityFunction? = {
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2),
                                  "responsibility_get_pid_responsible_for_pid") else { return nil }
@@ -305,47 +411,47 @@ final class UsageAppResolver {
     }
 }
 
-/// Meters every process's network bytes with a dedicated nettop.
-///
-/// The Monitor's nettop lists every socket once a second and counts loopback.
-/// This one asks only for per-process totals on the interfaces traffic can
-/// leave by (`-t external`), every five seconds: a local dev server talking
-/// to its own browser tab is not data usage.
-///
-/// nettop's output goes to a pseudo-terminal rather than a pipe. Into a pipe
-/// it block-buffers, and frames arrived minutes late in bursts; a terminal
-/// makes it write each line as it is ready.
+/// Meters per-process and per-socket external network traffic via a single
+/// `nettop` subprocess on a PTY, resolving destinations through `RecentHostNames`.
 final class UsageMeter: @unchecked Sendable {
-    static let sampleInterval = 5
+    static let sampleInterval = 2
     private static let flushInterval: TimeInterval = 30
 
     private let queue = DispatchQueue(label: "io.isaaclins.freesnitch.usage-meter", qos: .utility)
+    private let recentNames: RecentHostNames
     private var process: Process?
     private var input: Pipe?
     private var readSource: DispatchSourceRead?
     private var generation = 0
     private var running = false
     private var buffered = Data()
-    private var frame: [UsageCounterSample] = []
+    private var currentFrame: [UsageProcessFrame] = []
     private var sawHeader = false
     private var tracker = UsageCounterTracker()
     private let resolver = UsageAppResolver()
     private var restartDelay: TimeInterval = 5
     private var flushTimer: DispatchSourceTimer?
-
-    /// Called on the meter's queue with the bytes moved since the last frame.
-    var onUsage: (([UsageDelta], Date) -> Void)?
-    /// Called on the meter's queue every half minute, and when it stops.
-    var onFlush: (() -> Void)?
-
-    var isRunning: Bool { queue.sync { running } }
-    /// Whole frames read since the meter started, for the harness.
-    var framesRead: Int { queue.sync { frames } }
     private var frames = 0
 
-    /// Idempotent: a running meter keeps its baseline. The app asks the
-    /// helper to start monitoring every time it connects, and restarting here
-    /// would throw away ten seconds of usage each time.
+    private let liveLock = NSLock()
+    private var latestLive = UsageLiveSnapshot(intervalSeconds: Double(sampleInterval), entries: [])
+
+    var onUsage: (([UsageHostDelta], Date) -> Void)?
+    var onFlush: (() -> Void)?
+
+    init(recentNames: RecentHostNames) {
+        self.recentNames = recentNames
+    }
+
+    var isRunning: Bool { queue.sync { running } }
+    var framesRead: Int { queue.sync { frames } }
+
+    func liveSnapshot() -> UsageLiveSnapshot {
+        liveLock.lock()
+        defer { liveLock.unlock() }
+        return latestLive
+    }
+
     func start() {
         queue.sync {
             guard !running else { return }
@@ -376,13 +482,12 @@ final class UsageMeter: @unchecked Sendable {
         let current = generation
         tracker.reset()
         buffered = Data()
-        frame = []
+        currentFrame = []
         sawHeader = false
 
         var readFD: Int32 = -1
         var writeFD: Int32 = -1
         if openpty(&readFD, &writeFD, nil, nil, nil) == 0 {
-            // Raw, so the terminal neither echoes nor rewrites line endings.
             var settings = termios()
             if tcgetattr(writeFD, &settings) == 0 {
                 cfmakeraw(&settings)
@@ -401,13 +506,10 @@ final class UsageMeter: @unchecked Sendable {
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        p.arguments = ["-P", "-t", "external", "-x", "-L", "0",
+        p.arguments = ["-n", "-t", "external", "-x", "-L", "0",
                        "-J", "bytes_in,bytes_out", "-s", String(Self.sampleInterval)]
         p.standardOutput = FileHandle(fileDescriptor: writeFD, closeOnDealloc: false)
         p.standardError = FileHandle.nullDevice
-        // The same reason as the Monitor's nettop: at end of file on its
-        // standard input nettop spins (#142, #144). A pipe that stays open
-        // and never carries data keeps it asleep.
         let input = Pipe()
         p.standardInput = input
         p.terminationHandler = { [weak self] _ in
@@ -422,8 +524,6 @@ final class UsageMeter: @unchecked Sendable {
             scheduleRestartLocked(generation: current)
             return
         }
-        // The child has its own copy. Holding ours open would hide the end of
-        // the stream when nettop exits.
         close(writeFD)
         process = p
         self.input = input
@@ -453,8 +553,6 @@ final class UsageMeter: @unchecked Sendable {
         scheduleRestartLocked(generation: ended)
     }
 
-    /// Backs off to five minutes, so a nettop that cannot run at all (no
-    /// NetworkStatistics access) is not relaunched every few seconds forever.
     private func scheduleRestartLocked(generation scheduled: Int) {
         let delay = restartDelay
         restartDelay = min(restartDelay * 2, 300)
@@ -465,49 +563,103 @@ final class UsageMeter: @unchecked Sendable {
     }
 
     private func readAvailable(fd: Int32, generation reading: Int) {
-        var chunk = [UInt8](repeating: 0, count: 16 * 1024)
+        var chunk = [UInt8](repeating: 0, count: 32 * 1024)
         let count = read(fd, &chunk, chunk.count)
         if count < 0, errno == EAGAIN || errno == EINTR { return }
         guard count > 0 else {
-            // End of file, or EIO from a terminal whose other side is gone.
-            // The termination handler restarts nettop; this only stops the
-            // source from firing on a dead descriptor.
             if reading == generation { readSource?.cancel(); readSource = nil }
             return
         }
         guard reading == generation else { return }
         buffered.append(contentsOf: chunk[0..<count])
-        // Bytes, not characters, are cut into lines: a read can end inside a
-        // multi-byte character of a process name.
         while let newline = buffered.firstIndex(of: 0x0A) {
             let line = String(decoding: buffered[buffered.startIndex..<newline], as: UTF8.self)
             buffered.removeSubrange(buffered.startIndex...newline)
             handle(line: line)
         }
-        if buffered.count > 64 * 1024 { buffered.removeAll() }
+        if buffered.count > 256 * 1024 { buffered.removeAll() }
     }
 
     private func handle(line: String) {
-        if UsageFrameParser.isHeader(line) {
+        guard let parsed = UsageFrameParser.parseLine(line) else { return }
+        switch parsed {
+        case .header:
             if sawHeader { completeFrame() }
             sawHeader = true
-            frame = []
-            return
+            currentFrame = []
+        case .process(let sample):
+            guard sawHeader else { return }
+            currentFrame.append(UsageProcessFrame(process: sample, sockets: []))
+        case .socket(let sock):
+            guard sawHeader, !currentFrame.isEmpty else { return }
+            currentFrame[currentFrame.count - 1].sockets.append(sock)
         }
-        guard sawHeader, let sample = UsageFrameParser.sample(from: line) else { return }
-        frame.append(sample)
     }
 
     private func completeFrame() {
         frames += 1
-        let deltas = tracker.ingest(frame, at: ProcessInfo.processInfo.systemUptime)
+        let now = Date()
+        let (elapsed, processDeltas) = tracker.ingest(currentFrame, at: ProcessInfo.processInfo.systemUptime)
         restartDelay = 5
-        guard !deltas.isEmpty else { return }
-        let usage = deltas.map { delta in
-            UsageDelta(identity: resolver.identity(for: delta.sample),
-                       bytesIn: delta.bytesIn,
-                       bytesOut: delta.bytesOut)
+
+        struct AppHostKey: Hashable {
+            let appKey: String
+            let host: String
         }
-        onUsage?(usage, Date())
+        var folded: [AppHostKey: (identity: UsageAppIdentity, bytesIn: Int64, bytesOut: Int64)] = [:]
+        for procDelta in processDeltas {
+            let identity = resolver.identity(for: procDelta.sample)
+            for ep in procDelta.endpoints {
+                let host: String
+                if let ip = ep.remoteIP {
+                    host = recentNames.resolveHost(
+                        for: ip,
+                        pid: procDelta.sample.pid,
+                        appKey: identity.key,
+                        port: ep.remotePort,
+                        now: now
+                    )
+                } else {
+                    host = UsageLimits.unattributedHost
+                }
+                let key = AppHostKey(appKey: identity.key, host: host)
+                let cur = folded[key]
+                folded[key] = (
+                    identity: identity,
+                    bytesIn: (cur?.bytesIn ?? 0) &+ ep.bytesIn,
+                    bytesOut: (cur?.bytesOut ?? 0) &+ ep.bytesOut
+                )
+            }
+        }
+
+        let hostDeltas = folded.map { key, value in
+            UsageHostDelta(identity: value.identity, host: key.host, bytesIn: value.bytesIn, bytesOut: value.bytesOut)
+        }
+
+        let interval = max(elapsed, 0.5)
+        let liveEntries = hostDeltas
+            .map { d in
+                UsageLiveEntry(
+                    appKey: d.identity.key,
+                    appName: d.identity.displayName,
+                    bundleId: d.identity.bundleId,
+                    appPath: d.identity.path,
+                    kind: d.identity.kind,
+                    host: d.host,
+                    bytesIn: d.bytesIn,
+                    bytesOut: d.bytesOut,
+                    bytesInPerSec: Double(d.bytesIn) / interval,
+                    bytesOutPerSec: Double(d.bytesOut) / interval
+                )
+            }
+            .sorted { ($0.totalBytesPerSec, $0.appName, $0.host) > ($1.totalBytesPerSec, $1.appName, $1.host) }
+
+        liveLock.lock()
+        latestLive = UsageLiveSnapshot(timestamp: now, intervalSeconds: interval, entries: liveEntries)
+        liveLock.unlock()
+
+        if !hostDeltas.isEmpty {
+            onUsage?(hostDeltas, now)
+        }
     }
 }

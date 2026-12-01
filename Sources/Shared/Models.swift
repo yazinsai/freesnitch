@@ -26,6 +26,11 @@ public enum AppMode: String, Codable, CaseIterable, Sendable {
     case silentDeny
 }
 
+public struct Profile {
+    public static let alwaysName = "always"
+    public static let defaultName = "default"
+}
+
 public struct Rule: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var processBundleId: String?
@@ -57,7 +62,7 @@ public struct Rule: Identifiable, Codable, Hashable, Sendable {
         remoteIP: String? = nil,
         remotePort: Int? = nil,
         direction: RuleDirection = .outgoing,
-        action: RuleAction = .ask,
+        action: RuleAction = .deny,
         scope: RuleScope = .domain,
         priority: Int = 100,
         profile: String = Profile.alwaysName,
@@ -94,9 +99,6 @@ public struct Rule: Identifiable, Codable, Hashable, Sendable {
 }
 
 public struct Connection: Identifiable, Codable, Hashable, Sendable {
-    /// The process name on the DNS proxy's alerts. The proxy cannot tell
-    /// which app sent a lookup, so a rule remembered from such an alert
-    /// carries this name and no app, and covers every app's lookups.
     public static let dnsLookupProcessName = "dns"
 
     public enum Status: String, Codable, Sendable {
@@ -121,20 +123,8 @@ public struct Connection: Identifiable, Codable, Hashable, Sendable {
     public var protocolName: String
     public var bytesIn: Int64
     public var bytesOut: Int64
-    public var country: String?
-    public var countryCode: String?
-    /// The city the coordinates belong to. Nil means the geolocation database
-    /// knew only the country, and `latitude`/`longitude` are then the country
-    /// centroid rather than a place anyone connected to.
-    public var city: String?
-    public var latitude: Double?
-    public var longitude: Double?
     public var firstSeen: Date
     public var lastSeen: Date
-    /// A name this address was recently seen under, for display when the
-    /// connection itself carries only the address (#168). Never a rule target:
-    /// rules are written from `remoteHost` and `remoteIP`.
-    public var resolvedName: String?
 
     public init(
         id: UUID = UUID(),
@@ -151,11 +141,6 @@ public struct Connection: Identifiable, Codable, Hashable, Sendable {
         protocolName: String = "tcp",
         bytesIn: Int64 = 0,
         bytesOut: Int64 = 0,
-        country: String? = nil,
-        countryCode: String? = nil,
-        city: String? = nil,
-        latitude: Double? = nil,
-        longitude: Double? = nil,
         firstSeen: Date = Date(),
         lastSeen: Date = Date()
     ) {
@@ -173,215 +158,51 @@ public struct Connection: Identifiable, Codable, Hashable, Sendable {
         self.protocolName = protocolName
         self.bytesIn = bytesIn
         self.bytesOut = bytesOut
-        self.country = country
-        self.countryCode = countryCode
-        self.city = city
-        self.latitude = latitude
-        self.longitude = longitude
         self.firstSeen = firstSeen
         self.lastSeen = lastSeen
     }
 }
 
-public struct Profile: Identifiable, Codable, Hashable, Sendable {
-    public static let alwaysName = "always"
-    public static let defaultName = "default"
-
-    public var id: UUID
-    public var name: String
-    public var mode: AppMode
-    public var icon: String
-    public var isActive: Bool
-    /// Blocklists selected for this profile. The set is intentionally separate
-    /// from the global BlocklistInfo.enabled field, which is retained for
-    /// compatibility with older helpers and exports.
-    public var blocklistIDs: Set<UUID>
-
-    public init(
-        id: UUID = UUID(),
-        name: String,
-        mode: AppMode = .alert,
-        icon: String = "shield",
-        isActive: Bool = false,
-        blocklistIDs: Set<UUID> = []
-    ) {
-        self.id = id
-        self.name = name
-        self.mode = mode
-        self.icon = icon
-        self.isActive = isActive
-        self.blocklistIDs = blocklistIDs
-    }
-}
-
-/// A network fingerprint explicitly associated with one profile by the user.
-/// The gateway MAC is stored in canonical lower-case colon notation.
-public struct ProfileNetworkBinding: Identifiable, Codable, Hashable, Sendable {
-    public var id: UUID
-    public var profileName: String
-    public var gatewayMAC: String
-    public var createdAt: Date
-
-    public init(
-        id: UUID = UUID(),
-        profileName: String,
-        gatewayMAC: String,
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.profileName = profileName
-        self.gatewayMAC = gatewayMAC
-        self.createdAt = createdAt
-    }
-}
-
-/// The result shown to the user after a profile switch. A switch is reversible
-/// once, until another switch replaces this undo point.
-public struct ProfileSwitchNotice: Codable, Hashable, Sendable {
-    public var activeProfile: String
-    public var activeRuleCount: Int
-    public var pausedProfile: String?
-    public var pausedRuleCount: Int
-    public var canUndo: Bool
-
-    public init(
-        activeProfile: String,
-        activeRuleCount: Int,
-        pausedProfile: String? = nil,
-        pausedRuleCount: Int = 0,
-        canUndo: Bool = true
-    ) {
-        self.activeProfile = activeProfile
-        self.activeRuleCount = activeRuleCount
-        self.pausedProfile = pausedProfile
-        self.pausedRuleCount = pausedRuleCount
-        self.canUndo = canUndo
-    }
-
-    public var message: String {
-        let active = "\(activeRuleCount) rules active"
-        guard let pausedProfile, pausedRuleCount > 0 else { return active }
-        return "\(active), \(pausedRuleCount) \(pausedProfile) rules paused"
-    }
-}
-
-/// One authoritative policy assembled from exactly two rule layers: Always and
-/// the selected profile. Blocklists are deny-only sets and may be accumulated
-/// independently without adding another allow layer.
-public struct ProfilePolicy: Hashable, Sendable {
-    public let profile: Profile
-    public let alwaysRules: [Rule]
-    public let profileRules: [Rule]
-    public let rules: [Rule]
-    public let selectedBlocklistIDs: Set<UUID>
-
-    public init(
-        profile: Profile,
-        alwaysRules: [Rule],
-        profileRules: [Rule],
-        selectedBlocklistIDs: Set<UUID> = []
-    ) {
-        self.profile = profile
-        self.alwaysRules = alwaysRules
-        self.profileRules = profile.name == Profile.alwaysName ? [] : profileRules
-        self.rules = self.alwaysRules + self.profileRules
-        self.selectedBlocklistIDs = selectedBlocklistIDs
-    }
-
-    /// The rule layer count is deliberately fixed. There is no profile parent
-    /// or inherited allow layer that could make precedence ambiguous.
-    public var allowLayerCount: Int {
-        profileRules.isEmpty ? 1 : 2
-    }
-
-    public var activeRuleCount: Int {
-        rules.filter(\.enabled).count
-    }
-
-    public var activeProfileRuleCount: Int {
-        profileRules.filter(\.enabled).count
-    }
-
-    public var denyRuleCount: Int {
-        rules.filter { $0.enabled && $0.action == .deny }.count
-    }
-}
-
-public struct TrafficSample: Codable, Sendable {
-    public let timestamp: Date
-    public let bytesIn: Int64
-    public let bytesOut: Int64
-    public init(timestamp: Date, bytesIn: Int64, bytesOut: Int64) {
-        self.timestamp = timestamp
-        self.bytesIn = bytesIn
-        self.bytesOut = bytesOut
-    }
-}
-
-public struct ProcessUsage: Codable, Sendable {
-    public let processName: String
-    public let pid: Int32?
-    public let bytesIn: Int64
-    public let bytesOut: Int64
-    public init(processName: String, pid: Int32?, bytesIn: Int64, bytesOut: Int64) {
-        self.processName = processName
-        self.pid = pid
-        self.bytesIn = bytesIn
-        self.bytesOut = bytesOut
-    }
-}
-
 public struct HelperStatus: Codable, Sendable {
-    /// The build the helper process is actually running. Captured when the
-    /// process started, so an in-place update cannot change it under a daemon
-    /// that was never restarted.
     public let version: String
+    public let installedVersion: String?
     public let running: Bool
-    public let pfctlActive: Bool
-    public let pfctlError: String?
-    public let dnsProxyActive: Bool
-    public let dnsProxyPort: Int
+    public let meteringActive: Bool
+    public let usageDatabasePath: String
+    public let usageDatabaseBytes: Int64
+    public let mode: AppMode
     public let activeRules: Int
-    public let blockedToday: Int
-    /// The mode the helper restored from its store. The GUI defaults to
-    /// `.alert` before it connects, so without this the two disagree after a
-    /// restart and the GUI's default overwrites the user's real choice.
-    public var mode: AppMode = .alert
-    /// Optional for decoding status payloads from older helpers.
-    public var policyGeneration: UInt64?
-    /// The build currently installed on disk, read when the status was built.
-    /// Different from `version` exactly when the helper is stale. Optional so
-    /// status payloads from helpers that predate #36 still decode.
-    public var installedVersion: String?
-    public init(version: String, running: Bool, pfctlActive: Bool, pfctlError: String? = nil, dnsProxyActive: Bool, dnsProxyPort: Int, activeRules: Int, blockedToday: Int, mode: AppMode = .alert, policyGeneration: UInt64? = nil, installedVersion: String? = nil) {
-        self.mode = mode
-        self.policyGeneration = policyGeneration
-        self.installedVersion = installedVersion
-        self.version = version
-        self.running = running
-        self.pfctlActive = pfctlActive
-        self.pfctlError = pfctlError
-        self.dnsProxyActive = dnsProxyActive
-        self.dnsProxyPort = dnsProxyPort
-        self.activeRules = activeRules
-        self.blockedToday = blockedToday
-    }
-}
+    public let policyGeneration: UInt64
+    public let policyEpoch: UInt64
+    public let extensionConnected: Bool
+    public let extensionStatus: SharedRuleBridge.SnapshotStatus?
 
-public struct BlocklistInfo: Codable, Sendable, Identifiable, Hashable {
-    public var id: UUID
-    public var name: String
-    public var url: String
-    public var enabled: Bool
-    public var lastUpdated: Date?
-    public var entryCount: Int
-    public init(id: UUID = UUID(), name: String, url: String, enabled: Bool = true, lastUpdated: Date? = nil, entryCount: Int = 0) {
-        self.id = id
-        self.name = name
-        self.url = url
-        self.enabled = enabled
-        self.lastUpdated = lastUpdated
-        self.entryCount = entryCount
+    public init(
+        version: String,
+        installedVersion: String? = nil,
+        running: Bool,
+        meteringActive: Bool,
+        usageDatabasePath: String,
+        usageDatabaseBytes: Int64,
+        mode: AppMode = .silentAllow,
+        activeRules: Int,
+        policyGeneration: UInt64,
+        policyEpoch: UInt64,
+        extensionConnected: Bool = false,
+        extensionStatus: SharedRuleBridge.SnapshotStatus? = nil
+    ) {
+        self.version = version
+        self.installedVersion = installedVersion
+        self.running = running
+        self.meteringActive = meteringActive
+        self.usageDatabasePath = usageDatabasePath
+        self.usageDatabaseBytes = usageDatabaseBytes
+        self.mode = mode
+        self.activeRules = activeRules
+        self.policyGeneration = policyGeneration
+        self.policyEpoch = policyEpoch
+        self.extensionConnected = extensionConnected
+        self.extensionStatus = extensionStatus
     }
 }
 
@@ -391,48 +212,24 @@ public struct AppConstants {
     public static let bundleIdHelper = "io.isaaclins.freesnitch.helper"
     public static let bundleIdNetExt = "io.isaaclins.freesnitch.netext"
     public static let xpcMachServiceName = "io.isaaclins.freesnitch.helper"
-    /// App<->extension XPC. Must be prefixed by an app group the process owns,
-    /// so a regular (non-daemon) app can vend it via NSXPCListener.
     public static let ipcMachServiceName = "BHAF4L4726.io.isaaclins.freesnitch.ipc"
     public static let appGroup = "BHAF4L4726.io.isaaclins.freesnitch"
     public static let teamID = "BHAF4L4726"
-    public static let version: String =
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+    public static let supportDirectoryPath = "/Library/Application Support/FreeSnitch"
+    public static let rulesDatabasePath = "\(supportDirectoryPath)/rules.sqlite"
+    public static let usageDatabasePath = "\(supportDirectoryPath)/usage.sqlite"
 
-    /// The build number, when the running code has an Info.plist to read it
-    /// from. A bare command line tool has none, so this is optional rather
-    /// than defaulted: a wrong build number is worse than an absent one.
+    public static let version: String =
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.0"
+
     public static let buildNumber: String? =
         Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
 
-    /// Marketing version plus build, for example "0.2.0 (12)".
-    ///
-    /// The marketing version alone cannot identify a build. Every build of
-    /// this release reports "0.2.0", so a helper left over from an earlier
-    /// build answers with a version identical to the running app and a stale
-    /// helper stays invisible. That is exactly the incident behind #24, where
-    /// a build 10 helper served a build 11 app and the pf fix silently never
-    /// took effect.
     public static var buildIdentity: String {
         guard let buildNumber else { return version }
         return "\(version) (\(buildNumber))"
     }
 
-    /// Does a peer's reported identity describe the build we expect.
-    ///
-    /// The comparison is deliberately asymmetric.
-    ///
-    /// `expected` comes from a real bundle and normally knows its build
-    /// number. When it does, a peer that reports no build number is a helper
-    /// built before this check existed, and being unable to answer the
-    /// question is itself proof that it is stale. Treating that as a match was
-    /// the first version of this fix, and it meant the very first upgrade
-    /// carrying the fix could not detect the stale helper it was written for.
-    ///
-    /// When `expected` has no build number, typically a CLI running outside an
-    /// app bundle, nothing can be proven, so fall back to the marketing
-    /// version. A mismatch we cannot demonstrate must not be reported: a
-    /// firewall that cries wolf gets ignored.
     public static func identityMatches(reported: String, expected: String) -> Bool {
         if reported == expected { return true }
         guard expected.contains("(") else {
@@ -444,30 +241,10 @@ public struct AppConstants {
     private static func marketingVersion(of identity: String) -> String {
         identity.split(separator: " ").first.map(String.init) ?? identity
     }
-    /// The privileged recovery command for replacing a stale helper. Shared so
-    /// the GUI banner and the CLI doctor cannot drift into telling the user two
-    /// different things.
-    /// Emitted by the helper when the active profile changes, so a connected
-    /// GUI resynchronizes from the helper-owned snapshot instead of guessing.
-    public static let profilePolicyChangedLogMessage = "Active profile policy changed; resynchronizing."
 
     public static let helperKickstartCommand =
         "sudo launchctl kickstart -k system/io.isaaclins.freesnitch.helper"
 
-    /// The same restart, without `sudo`, for the already-root helper to run on
-    /// itself when the signed GUI asks it to finish an update. Never a bootout,
-    /// never an unregister: #24 showed that path can delete the service.
     public static let helperKickstartArguments =
         ["kickstart", "-k", "system/io.isaaclins.freesnitch.helper"]
-
-    public static let dnsProxyPort: UInt16 = 53
-    public static let defaultDoHUpstream = "https://cloudflare-dns.com/dns-query"
-
-    public static var supportDir: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        let dir = base.appendingPathComponent("FreeSnitch", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
 }

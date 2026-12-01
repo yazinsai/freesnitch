@@ -34,11 +34,6 @@ fileGroups:
   - Resources
   - Scripts
 
-packages:
-  Sparkle:
-    url: https://github.com/sparkle-project/Sparkle
-    exactVersion: 2.10.1
-
 targets:
   FreeSnitch:
     type: application
@@ -53,42 +48,22 @@ targets:
         CFBundleName: FreeSnitch
         CFBundleDisplayName: FreeSnitch
         CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "35"
+        CFBundleVersion: "37"
         LSMinimumSystemVersion: "13.0"
         LSUIElement: true
         NSHumanReadableCopyright: "© 2026 FreeSnitch contributors. MIT License."
-        NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
-        # Only used to place the "your Mac" node on the connection map. The
-        # map degrades to endpoints without lines when this is refused.
-        NSLocationWhenInUseUsageDescription: "FreeSnitch shows your Mac on the connection map so you can see where your traffic goes."
         NSPrincipalClass: NSApplication
         LSApplicationCategoryType: public.app-category.utilities
-        SUFeedURL: "https://isaaclins.com/freesnitch/appcast.xml"
-        SUPublicEDKey: "s19KDKXgrxZQgfYO2yymuly/OjXMOpCpwqsIvVebbfU="
-        SUEnableAutomaticChecks: true
-        SUScheduledCheckInterval: 86400
-        SUAllowsAutomaticUpdates: false
     entitlements:
       path: Sources/GUI/FreeSnitch.entitlements
       properties:
         com.apple.security.app-sandbox: false
         com.apple.security.network.client: true
         com.apple.security.network.server: true
-        # NOTE: com.apple.developer.networking.networkextension and
-        # com.apple.developer.system-extension.install are deliberately absent.
-        # They are restricted entitlements: without an Apple-issued
-        # provisioning profile embedded in the bundle, AMFI can refuse to start
-        # the process at all, and the app simply never opens for the user. They
-        # come back only together with the two Developer ID profiles (app and
-        # extension); see docs/NETWORK-EXTENSION.md.
         com.apple.security.application-groups:
           - BHAF4L4726.io.isaaclins.freesnitch
     settings:
       base:
-        # Xcode 27 no longer falls back to the target name here: without an
-        # explicit PRODUCT_NAME the Swift module name resolves to "" and the
-        # build fails with 'Module name "" is not a valid identifier'.
         PRODUCT_NAME: FreeSnitch
         PRODUCT_MODULE_NAME: FreeSnitch
         PRODUCT_BUNDLE_IDENTIFIER: io.isaaclins.freesnitch
@@ -104,9 +79,6 @@ targets:
         runOnlyWhenInstalling: false
         script: |
           set -e
-          # Restricted entitlements (Network Extension, System Extension) are
-          # only honoured when an Apple-issued profile is embedded in the
-          # bundle. Without it AMFI can refuse to start the process at all.
           PROFILE="${SRCROOT}/Profiles/app.provisionprofile"
           if [ -f "$PROFILE" ]; then
             cp -f "$PROFILE" "${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}/Contents/embedded.provisionprofile"
@@ -140,18 +112,12 @@ targets:
             echo "warning: CLI binary not found, skipping embed"
           fi
     dependencies:
-      - package: Sparkle
       - target: FreeSnitchHelper
         embed: false
         link: false
       - target: FreeSnitchCLI
         embed: false
         link: false
-      # This spec is the contributor build and deliberately omits the system
-      # extension, so the app can be built without this team's Developer ID
-      # provisioning profiles. Shipping releases are not built from here:
-      # Scripts/release.sh generates the firewall flavour with
-      #   xcodegen generate --spec project-netext.yml
 
   FreeSnitchNetExt:
     type: system-extension
@@ -167,7 +133,7 @@ targets:
         CFBundleName: FreeSnitchNetExt
         CFBundleDisplayName: FreeSnitch Network Extension
         CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "35"
+        CFBundleVersion: "37"
         CFBundlePackageType: SYSX
         LSMinimumSystemVersion: "13.0"
         NSSystemExtensionUsageDescription: "FreeSnitch filters per-app network connections."
@@ -185,11 +151,6 @@ targets:
           - content-filter-provider-systemextension
     settings:
       base:
-        # sysextd matches an embedded extension by FILENAME, not by the
-        # identifier in its Info.plist, so the bundle has to be called
-        # <bundle id>.systemextension. Named anything else, activation fails
-        # with "Extension not found in App bundle" even though the bundle is
-        # right there with the correct identifier, entitlements and signature.
         PRODUCT_NAME: io.isaaclins.freesnitch.netext
         PRODUCT_BUNDLE_IDENTIFIER: io.isaaclins.freesnitch.netext
         PRODUCT_MODULE_NAME: FreeSnitchNetExt

@@ -28,8 +28,6 @@ targets:
         com.apple.developer.networking.networkextension:
           - content-filter-provider-systemextension
         com.apple.developer.system-extension.install: true
-        com.apple.security.application-groups:
-          - BHAF4L4726.io.isaaclins.freesnitch
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: Sources/GUI/FreeSnitch-netext.entitlements

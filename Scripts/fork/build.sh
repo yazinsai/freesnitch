@@ -52,10 +52,6 @@ find "$SRC/Sources" "$SRC/project.yml" "$SRC/project-netext.yml" -type f \
     s/io\.isaaclins\.freesnitch/$ENV{PREFIX}/g;
     s/FreeSnitch App DeveloperID 2026/$ENV{APP_PROFILE_NAME}/g;
     s/FreeSnitch NetExt DeveloperID 2026/$ENV{NETEXT_PROFILE_NAME}/g;
-    # Upstream releases are signed by another team and must never replace
-    # this build, so the update feed is turned off.
-    s{(SUFeedURL:\s*).*}{$1"https://github.com/yazinsai/freesnitch/releases"};
-    s/(SUEnableAutomaticChecks:\s*)true/$1false/;
   '
 if grep -rIn "BHAF4L4726\|io\.isaaclins\.freesnitch" "$SRC/Sources" "$SRC/project.yml" "$SRC/project-netext.yml"; then
   die "upstream identifiers survived the rewrite"
@@ -94,13 +90,6 @@ NETEXT="$APP/Contents/Library/SystemExtensions/$PREFIX.netext.systemextension"
 
 # 4. Re-sign nested code inside-out (same order as Scripts/release.sh).
 sign() { codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$@"; }
-SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
-SV="$(cd "$SPARKLE/Versions/Current" && pwd -P)"
-sign "$SV/XPCServices/Downloader.xpc"
-sign "$SV/XPCServices/Installer.xpc"
-sign "$SV/Updater.app"
-sign "$SV/Autoupdate"
-sign "$SPARKLE"
 sign --entitlements "$SRC/Sources/Helper/Helper.entitlements" "$APP/Contents/MacOS/FreeSnitchHelper"
 [[ -f "$APP/Contents/Helpers/freesnitch" ]] && sign --identifier "$PREFIX.cli" "$APP/Contents/Helpers/freesnitch"
 sign --entitlements "$SRC/Sources/NetExt/NetExt.entitlements" "$NETEXT"

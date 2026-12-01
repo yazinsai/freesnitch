@@ -256,7 +256,8 @@ final class HelperBundleWatchdog: @unchecked Sendable {
     /// this watchdog is the user-facing enforcement toggle.
     func startWatching(service: HelperService) {
         start { completion in
-            service.setEnforcementEnabled(false, reply: completion)
+            service.standDown()
+            completion(true, nil)
         }
     }
 

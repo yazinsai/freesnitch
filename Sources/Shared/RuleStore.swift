@@ -3,20 +3,16 @@ import SQLite3
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+/// Compact SQLite store for firewall rules and monotonic policy epoch/generation.
+/// Holds only rules and tiny key-value settings — never connection logs.
 public final class RuleStore: @unchecked Sendable {
     public struct PolicyState: Sendable {
         public let mode: AppMode
         public let rules: [Rule]
         public let generation: UInt64
-        /// The session that is publishing this state. `PolicyEpoch.unknown`
-        /// until `beginPolicySession()` has been called, so a store that never
-        /// opened a session can never claim authority over a running one.
         public let epoch: UInt64
 
-        public init(mode: AppMode,
-                    rules: [Rule],
-                    generation: UInt64,
-                    epoch: UInt64 = PolicyEpoch.unknown) {
+        public init(mode: AppMode, rules: [Rule], generation: UInt64, epoch: UInt64 = PolicyEpoch.unknown) {
             self.mode = mode
             self.rules = rules
             self.generation = generation
@@ -24,9 +20,6 @@ public final class RuleStore: @unchecked Sendable {
         }
     }
 
-    /// The outcome of opening a helper session, including whether the new
-    /// epoch reached disk. The caller must be able to say so out loud rather
-    /// than assume durability it does not have.
     public struct PolicySession: Sendable {
         public let epoch: UInt64
         public let generation: UInt64
@@ -39,60 +32,22 @@ public final class RuleStore: @unchecked Sendable {
         }
     }
 
-    public struct PolicyDraft {
-        public var mode: AppMode
-        public var rules: [Rule]
-        /// Set to also write this mode to the active profile, in the same
-        /// transaction. What is enforced is the active profile's mode.
-        public var activeProfileMode: AppMode?
-
-        public init(mode: AppMode, rules: [Rule]) {
-            self.mode = mode
-            self.rules = rules
-        }
-    }
-
-    public enum PolicyStoreError: Error {
+    public enum PolicyStoreError: Error, LocalizedError {
         case generationExhausted
-    }
-
-    public enum StoreError: Error, LocalizedError, Equatable, Sendable {
-        case profileNotFound(String)
-        case profileAlreadyExists(String)
-        case cannotDeleteDefaultProfile
-        case cannotDeleteLastProfile
-        case blocklistNotFound(UUID)
-        case blocklistAlreadyExists(String)
-        case invalidBlocklistName
-        case invalidBlocklistURL(String)
-        case noValidBlocklistEntries
-        case tooManyBlocklistEntries(Int)
+        case sqlite(String)
 
         public var errorDescription: String? {
             switch self {
-            case .profileNotFound(let name): return "Profile `\(name)` was not found."
-            case .profileAlreadyExists(let name): return "Profile `\(name)` already exists."
-            case .cannotDeleteDefaultProfile: return "The default profile cannot be deleted."
-            case .cannotDeleteLastProfile: return "At least one profile must remain."
-            case .blocklistNotFound(let id): return "Blocklist `\(id.uuidString)` was not found."
-            case .blocklistAlreadyExists(let name): return "Blocklist `\(name)` already exists."
-            case .invalidBlocklistName: return "The blocklist name cannot be empty."
-            case .invalidBlocklistURL(let reason): return "Invalid blocklist URL: \(reason)."
-            case .noValidBlocklistEntries: return "None of those lines is a domain name."
-            case .tooManyBlocklistEntries(let limit): return "A hand-edited list holds at most \(limit) entries."
+            case .generationExhausted: return "policy generation counter exhausted"
+            case .sqlite(let message): return message
             }
         }
     }
 
     public static let policyGenerationSettingKey = "policy_generation"
     public static let policyEpochSettingKey = "policy_epoch"
-    private static let modeSettingKey = "mode"
 
-    /// Assigned once per process by `beginPolicySession()`. Held in memory so
-    /// every snapshot this session publishes carries the same epoch even if a
-    /// later write to the settings table fails.
     private var sessionEpoch: UInt64 = PolicyEpoch.unknown
-
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "io.isaaclins.freesnitch.rulestore")
     public let path: String
@@ -101,17 +56,23 @@ public final class RuleStore: @unchecked Sendable {
         self.path = path
         let dir = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        if sqlite3_open(path, &db) != SQLITE_OK {
-            throw NSError(domain: "RuleStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "open failed"])
+        if sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
+            let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+            if let db { sqlite3_close(db) }
+            db = nil
+            throw PolicyStoreError.sqlite(msg)
         }
         try setup()
     }
 
-    deinit { if db != nil { sqlite3_close(db) } }
+    deinit {
+        if let db { sqlite3_close(db) }
+    }
 
     private func setup() throws {
         let ddl = """
         PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS rules (
             id TEXT PRIMARY KEY,
             process_bundle_id TEXT,
@@ -134,1463 +95,240 @@ public final class RuleStore: @unchecked Sendable {
             last_used_at REAL,
             hit_count INTEGER
         );
-        CREATE INDEX IF NOT EXISTS idx_rules_profile ON rules(profile);
         CREATE INDEX IF NOT EXISTS idx_rules_process ON rules(process_path);
         CREATE INDEX IF NOT EXISTS idx_rules_host ON rules(remote_host);
-
-        CREATE TABLE IF NOT EXISTS connections (
-            id TEXT PRIMARY KEY,
-            pid INTEGER,
-            process_name TEXT,
-            process_path TEXT,
-            process_bundle_id TEXT,
-            local_port INTEGER,
-            remote_host TEXT,
-            remote_ip TEXT,
-            remote_port INTEGER,
-            direction TEXT,
-            status TEXT,
-            protocol_name TEXT,
-            bytes_in INTEGER,
-            bytes_out INTEGER,
-            country TEXT,
-            country_code TEXT,
-            latitude REAL,
-            longitude REAL,
-            first_seen REAL,
-            last_seen REAL
-        );
-        CREATE INDEX IF NOT EXISTS idx_conn_status ON connections(status);
-        CREATE INDEX IF NOT EXISTS idx_conn_pid ON connections(pid);
-        CREATE INDEX IF NOT EXISTS idx_conn_last_seen ON connections(last_seen DESC);
-
-        CREATE TABLE IF NOT EXISTS profiles (
-            id TEXT PRIMARY KEY,
-            name TEXT UNIQUE,
-            mode TEXT,
-            icon TEXT,
-            is_active INTEGER
-        );
-
-        CREATE TABLE IF NOT EXISTS blocklists (
-            id TEXT PRIMARY KEY,
-            name TEXT UNIQUE,
-            url TEXT,
-            enabled INTEGER,
-            last_updated REAL,
-            entry_count INTEGER
-        );
-
-        CREATE TABLE IF NOT EXISTS profile_blocklists (
-            profile_name TEXT NOT NULL,
-            blocklist_id TEXT NOT NULL,
-            PRIMARY KEY(profile_name, blocklist_id)
-        );
-
-        -- What a blocklist actually contains, so the question "is this domain
-        -- on a list" can be answered without pulling a list into the GUI (#79).
-        -- Kept on disk rather than in the helper's memory: the bundled lists
-        -- run to hundreds of thousands of names.
-        CREATE TABLE IF NOT EXISTS blocklist_entries (
-            blocklist_id TEXT NOT NULL,
-            domain TEXT NOT NULL,
-            PRIMARY KEY(blocklist_id, domain)
-        );
-        CREATE INDEX IF NOT EXISTS idx_blocklist_entries_domain
-            ON blocklist_entries(domain);
-
-        CREATE TABLE IF NOT EXISTS profile_network_bindings (
-            id TEXT PRIMARY KEY,
-            profile_name TEXT NOT NULL,
-            gateway_mac TEXT NOT NULL UNIQUE,
-            created_at REAL NOT NULL
-        );
-
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT
         );
         """
         try exec(ddl)
-        try seedProfiles()
-        try seedBlocklists()
-        try migrateLegacyRuleProfiles()
-        try seedDefaultProfileBlocklists()
-        try normalizeActiveProfile()
     }
 
-    private func seedProfiles() throws {
-        let defaults: [Profile] = [
-            // A fresh install learns quietly instead of training the user to
-            // reflexively click Allow through dozens of first-run prompts.
-            // Insights says plainly that Silent Allow blocks nothing (D9).
-            Profile(name: "default", mode: .silentAllow, icon: "shield", isActive: true),
-            Profile(name: "home", mode: .silentAllow, icon: "house"),
-            Profile(name: "public-wifi", mode: .alert, icon: "wifi.exclamationmark"),
-            Profile(name: "lockdown", mode: .silentDeny, icon: "lock.shield")
-        ]
-        for p in defaults { try insertProfileIfMissing(p) }
-    }
-
-    private func seedBlocklists() throws {
-        let defaults: [BlocklistInfo] = [
-            BlocklistInfo(name: "1Hosts (Lite)", url: "https://o0.pages.dev/Lite/hosts.txt"),
-            BlocklistInfo(name: "OISD (small)", url: "https://small.oisd.nl/"),
-            BlocklistInfo(name: "StevenBlack unified", url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"),
-            BlocklistInfo(name: "AdGuard DNS", url: "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt"),
-            // HaGeZi deprecated the hosts format on 2026-08-01 and the GitHub
-            // repository is gone, so the old raw.githubusercontent URL is a 404.
-            // The GitLab mirror still publishes daily, in Adblock syntax, which
-            // BlocklistManager already parses.
-            BlocklistInfo(name: "HaGeZi Multi Light", url: "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/light.txt"),
-            BlocklistInfo(name: "URLhaus", url: "https://urlhaus.abuse.ch/downloads/hostfile/"),
-            BlocklistInfo(name: "Anti-PopAds", url: "https://raw.githubusercontent.com/Yhonay/antipopads/master/hosts"),
-            BlocklistInfo(name: "Peter Lowe", url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext")
-        ]
-        for b in defaults { try insertBlocklistIfMissing(b) }
-    }
-
-    /// Rules written before profiles became real used `default` for the one
-    /// global rule set. Migrate those rows once so the seeded `default` place
-    /// profile can remain a real, independently editable profile.
-    private func migrateLegacyRuleProfiles() throws {
-        guard getSettingLocked("profiles_rules_migrated") == nil else { return }
-        try exec("UPDATE rules SET profile='\(Profile.alwaysName)' WHERE profile IS NULL OR profile='' OR profile='default';")
-        try setSettingLocked("profiles_rules_migrated", "1")
-    }
-
-    /// Preserve the old all-enabled blocklist behavior for the seeded profiles
-    /// only on the first profile-selection migration. Later edits are never
-    /// overwritten on startup.
-    private func seedDefaultProfileBlocklists() throws {
-        guard getSettingLocked("profiles_blocklists_seeded") == nil else { return }
-        var blocklistIDs: [String] = []
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        // Seed from what is enabled today, so an upgrade preserves the lists
-        // the user already chose instead of switching everything back on.
-        guard sqlite3_prepare_v2(db, "SELECT id FROM blocklists WHERE enabled=1;", -1, &stmt, nil) == SQLITE_OK else { return }
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            blocklistIDs.append(text(stmt, 0))
-        }
-        for profile in [Profile.defaultName, "home", "public-wifi", "lockdown"] {
-            for id in blocklistIDs {
-                try execute("INSERT OR IGNORE INTO profile_blocklists(profile_name,blocklist_id) VALUES(?,?);") { statement in
-                    sqlite3_bind_text(statement, 1, profile, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(statement, 2, id, -1, SQLITE_TRANSIENT)
-                }
-            }
-        }
-        try setSettingLocked("profiles_blocklists_seeded", "1")
-    }
-
-    private func normalizeActiveProfile() throws {
-        var activeCount = 0
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM profiles WHERE is_active=1;", -1, &stmt, nil) == SQLITE_OK,
-           sqlite3_step(stmt) == SQLITE_ROW {
-            activeCount = Int(sqlite3_column_int(stmt, 0))
-        }
-        guard activeCount == 1 else {
-            try exec("UPDATE profiles SET is_active=0;")
-            try execute("UPDATE profiles SET is_active=1 WHERE name=?;") { statement in
-                sqlite3_bind_text(statement, 1, Profile.defaultName, -1, SQLITE_TRANSIENT)
-            }
-            return
-        }
-    }
-
-    private func insertProfileIfMissing(_ p: Profile) throws {
-        let sql = "INSERT OR IGNORE INTO profiles(id,name,mode,icon,is_active) VALUES (?,?,?,?,?);"
-        try execute(sql) { stmt in
-            sqlite3_bind_text(stmt, 1, p.id.uuidString, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, p.name, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 3, p.mode.rawValue, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 4, p.icon, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 5, p.isActive ? 1 : 0)
-        }
-    }
-
-    private func insertBlocklistIfMissing(_ b: BlocklistInfo) throws {
-        let sql = "INSERT OR IGNORE INTO blocklists(id,name,url,enabled,last_updated,entry_count) VALUES (?,?,?,?,?,?);"
-        try execute(sql) { stmt in
-            sqlite3_bind_text(stmt, 1, b.id.uuidString, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, b.name, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 3, b.url, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 4, b.enabled ? 1 : 0)
-            if let d = b.lastUpdated { sqlite3_bind_double(stmt, 5, d.timeIntervalSince1970) } else { sqlite3_bind_null(stmt, 5) }
-            sqlite3_bind_int(stmt, 6, Int32(b.entryCount))
-        }
-    }
-
-    private func exec(_ sql: String) throws {
-        try queue.sync { try execLocked(sql) }
-    }
-
-    private func execLocked(_ sql: String) throws {
-        var err: UnsafeMutablePointer<CChar>?
-        if sqlite3_exec(db, sql, nil, nil, &err) != SQLITE_OK {
-            let msg = err.map { String(cString: $0) } ?? "unknown"
-            sqlite3_free(err)
-            throw NSError(domain: "RuleStore", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
-        }
-    }
-
-    private func execute(_ sql: String, _ bind: (OpaquePointer?) -> Void) throws {
-        try queue.sync { try executeLocked(sql, bind) }
-    }
-
-    private func executeLocked(_ sql: String, _ bind: (OpaquePointer?) -> Void) throws {
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw NSError(domain: "RuleStore", code: 3, userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
-        }
-        bind(stmt)
-        let rc = sqlite3_step(stmt)
-        if rc != SQLITE_DONE && rc != SQLITE_ROW {
-            throw NSError(domain: "RuleStore", code: 4, userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
-        }
-    }
-
-    private func setSettingLocked(_ key: String, _ value: String) throws {
-        try executeLocked("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?);") { stmt in
-            sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT)
-        }
-    }
-
-    private func getSettingLocked(_ key: String) -> String? {
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT value FROM settings WHERE key=?;", -1, &stmt, nil) == SQLITE_OK else { return nil }
-        sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
-        if sqlite3_step(stmt) == SQLITE_ROW { return text(stmt, 0) }
-        return nil
-    }
-
-    /// Opens a new helper session: advances the persisted epoch, and makes the
-    /// policy generation durable even when nothing has ever mutated policy.
-    ///
-    /// The machine in #70 had no `policy_generation` row at all, so a restarted
-    /// helper published generation zero against an extension still holding
-    /// eight. Writing the floor here means a restart can never rewind the
-    /// generation inside one epoch, and advancing the epoch means a restart is
-    /// recognised as the owner returning rather than as a stale client.
-    ///
-    /// The epoch advances in memory whether or not the write succeeds. An
-    /// unwritable database therefore degrades to two sessions sharing an epoch,
-    /// which is exactly the generation-only comparison older builds performed,
-    /// and never to a session that is silently outranked by its predecessor.
     @discardableResult
     public func beginPolicySession() -> PolicySession {
         queue.sync {
-            let storedEpoch = UInt64(getSettingLocked(Self.policyEpochSettingKey) ?? "") ?? PolicyEpoch.unknown
-            let epoch = PolicyEpoch.next(after: storedEpoch)
-            sessionEpoch = epoch
-            var persisted = true
-            do {
-                try setSettingLocked(Self.policyEpochSettingKey, String(epoch))
-            } catch {
-                persisted = false
-            }
-            let generation = UInt64(getSettingLocked(Self.policyGenerationSettingKey) ?? "") ?? 0
-            do {
-                try persistPolicyGenerationLocked(atLeast: generation)
-            } catch {
-                persisted = false
-            }
-            return PolicySession(epoch: epoch, generation: generation, persisted: persisted)
+            let storedEpoch = getSettingLocked(Self.policyEpochSettingKey).flatMap(UInt64.init) ?? PolicyEpoch.unknown
+            let nextEpoch = PolicyEpoch.next(after: storedEpoch)
+            sessionEpoch = nextEpoch
+            let generation = getSettingLocked(Self.policyGenerationSettingKey).flatMap(UInt64.init) ?? 0
+            let persisted = setSettingLocked(Self.policyEpochSettingKey, value: String(nextEpoch))
+            return PolicySession(epoch: nextEpoch, generation: generation, persisted: persisted)
         }
     }
 
-    /// Makes a generation durable outside `mutatePolicy`, so every value the
-    /// helper has already published survives a restart of that helper.
-    public func recordPolicyGeneration(atLeast generation: UInt64) throws {
-        try queue.sync { try persistPolicyGenerationLocked(atLeast: generation) }
-    }
-
-    /// Writes the generation row when it is missing or lower than `generation`.
-    /// Never lowers a stored value: this is a floor, not an assignment.
-    private func persistPolicyGenerationLocked(atLeast generation: UInt64) throws {
-        let stored = UInt64(getSettingLocked(Self.policyGenerationSettingKey) ?? "")
-        guard let stored else {
-            try setSettingLocked(Self.policyGenerationSettingKey, String(generation))
-            return
-        }
-        guard stored < generation else { return }
-        try setSettingLocked(Self.policyGenerationSettingKey, String(generation))
-    }
-
-    public func policyState() -> PolicyState {
-        queue.sync { policyStateLocked() }
-    }
-
-    /// The policy that should actually be enforced: the active profile's
-    /// strictness plus exactly two rule layers, Always and that profile.
-    /// The generation is the same committed policy generation, so existing
-    /// snapshot gating is unchanged.
     public func activePolicyState() -> PolicyState {
-        queue.sync { activePolicyStateLocked() }
-    }
-
-    private func activePolicyStateLocked() -> PolicyState {
-        let generation = UInt64(getSettingLocked(Self.policyGenerationSettingKey) ?? "") ?? 0
-        guard let profile = activeProfileLocked() else {
-            // No profile at all: the Always layer only, never every
-            // profile's rules (issue #184).
-            return PolicyState(mode: policyStateLocked().mode,
-                               rules: allRulesLocked(profile: Profile.alwaysName),
-                               generation: generation,
-                               epoch: sessionEpoch)
-        }
-        return PolicyState(mode: profile.mode,
-                           rules: layeredRulesLocked(profileName: profile.name),
-                           generation: generation,
-                           epoch: sessionEpoch)
-    }
-
-    public func profilePolicy(named name: String) throws -> ProfilePolicy {
-        try queue.sync {
-            guard let profile = profileLocked(named: name) else {
-                throw StoreError.profileNotFound(name)
-            }
-            return profilePolicyLocked(profile)
-        }
-    }
-
-    public func activeProfilePolicy() throws -> ProfilePolicy {
-        try queue.sync {
-            guard let profile = activeProfileLocked() else {
-                throw StoreError.profileNotFound(Profile.defaultName)
-            }
-            return profilePolicyLocked(profile)
-        }
-    }
-
-    private func profilePolicyLocked(_ profile: Profile) -> ProfilePolicy {
-        ProfilePolicy(profile: profile,
-                      alwaysRules: allRulesLocked(profile: Profile.alwaysName),
-                      profileRules: allRulesLocked(profile: profile.name),
-                      selectedBlocklistIDs: profileBlocklistIDsLocked(profileName: profile.name))
-    }
-
-    /// Applies one complete mode/rule mutation and its generation in a single
-    /// SQLite transaction. The helper owns the closure, so a reload can
-    /// validate the complete batch before this method commits anything.
-    @discardableResult
-    public func mutatePolicy(_ change: (inout PolicyDraft) throws -> Void) throws -> PolicyState {
-        try queue.sync { try mutatePolicyLocked(change) }
-    }
-
-    /// Commits like `mutatePolicy`, but returns the policy that is enforced
-    /// afterwards: the active profile's mode with the Always rules, then that
-    /// profile's rules. `mutatePolicy` returns every profile's rules, and
-    /// publishing that to pf and the DNS proxy enforced profiles that are not
-    /// active (issue #184). Both are read in one critical section, so a
-    /// profile switch cannot land between the commit and the read.
-    public func mutateActivePolicy(_ change: (inout PolicyDraft) throws -> Void) throws -> PolicyState {
-        try queue.sync {
-            _ = try mutatePolicyLocked(change)
-            return activePolicyStateLocked()
-        }
-    }
-
-    private func mutatePolicyLocked(_ change: (inout PolicyDraft) throws -> Void) throws -> PolicyState {
-        let current = policyStateLocked()
-        var draft = PolicyDraft(mode: current.mode, rules: current.rules)
-        try change(&draft)
-        guard current.generation < UInt64.max else {
-            throw PolicyStoreError.generationExhausted
-        }
-        let nextGeneration = current.generation + 1
-
-        try execLocked("BEGIN IMMEDIATE;")
-        do {
-            try replaceRulesLocked(draft.rules)
-            try setSettingLocked(Self.modeSettingKey, draft.mode.rawValue)
-            if let profileMode = draft.activeProfileMode, let profile = activeProfileLocked() {
-                try executeLocked("UPDATE profiles SET mode=? WHERE id=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, profileMode.rawValue, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, profile.id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-            }
-            try setSettingLocked(Self.policyGenerationSettingKey, String(nextGeneration))
-            try execLocked("COMMIT;")
-        } catch {
-            try? execLocked("ROLLBACK;")
-            throw error
-        }
-        // Read the committed ordering back so the helper runtime and
-        // every later authoritative snapshot use the same persisted rule
-        // order, including priority tie-breaks.
-        return policyStateLocked()
-    }
-
-    private func policyStateLocked() -> PolicyState {
-        // Missing means a genuinely fresh database. Existing installs retain
-        // their stored choice, while a new user starts honestly in Silent
-        // Allow and can move to Alert once Insights has a real picture.
-        let mode = AppMode(rawValue: getSettingLocked(Self.modeSettingKey) ?? "") ?? .silentAllow
-        let generation = UInt64(getSettingLocked(Self.policyGenerationSettingKey) ?? "") ?? 0
-        return PolicyState(mode: mode,
-                           rules: allRulesLocked(profile: nil),
-                           generation: generation,
-                           epoch: sessionEpoch)
-    }
-
-    private func replaceRulesLocked(_ rules: [Rule]) throws {
-        try execLocked("DELETE FROM rules;")
-        for rule in rules { try upsertRuleLocked(rule) }
-    }
-
-    public func upsertRule(_ r: Rule) throws {
-        try queue.sync { try upsertRuleLocked(r) }
-    }
-
-    private func upsertRuleLocked(_ r: Rule) throws {
-        let sql = """
-        INSERT OR REPLACE INTO rules(
-            id, process_bundle_id, process_path, process_name, remote_host, remote_ip,
-            remote_port, direction, action, scope, priority, profile, group_name, notes,
-            enabled, temporary, created_at, expires_at, last_used_at, hit_count
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
-        """
-        try executeLocked(sql) { stmt in
-            sqlite3_bind_text(stmt, 1, r.id.uuidString, -1, SQLITE_TRANSIENT)
-            bindOpt(stmt, 2, r.processBundleId)
-            bindOpt(stmt, 3, r.processPath)
-            bindOpt(stmt, 4, r.processName)
-            bindOpt(stmt, 5, r.remoteHost)
-            bindOpt(stmt, 6, r.remoteIP)
-            if let p = r.remotePort { sqlite3_bind_int(stmt, 7, Int32(p)) } else { sqlite3_bind_null(stmt, 7) }
-            sqlite3_bind_text(stmt, 8, r.direction.rawValue, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 9, r.action.rawValue, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 10, r.scope.rawValue, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 11, Int32(r.priority))
-            sqlite3_bind_text(stmt, 12, r.profile, -1, SQLITE_TRANSIENT)
-            bindOpt(stmt, 13, r.groupName)
-            bindOpt(stmt, 14, r.notes)
-            sqlite3_bind_int(stmt, 15, r.enabled ? 1 : 0)
-            sqlite3_bind_int(stmt, 16, r.temporary ? 1 : 0)
-            sqlite3_bind_double(stmt, 17, r.createdAt.timeIntervalSince1970)
-            if let e = r.expiresAt { sqlite3_bind_double(stmt, 18, e.timeIntervalSince1970) } else { sqlite3_bind_null(stmt, 18) }
-            if let l = r.lastUsedAt { sqlite3_bind_double(stmt, 19, l.timeIntervalSince1970) } else { sqlite3_bind_null(stmt, 19) }
-            sqlite3_bind_int(stmt, 20, Int32(r.hitCount))
-        }
-    }
-
-    public func deleteRule(id: UUID) throws {
-        try queue.sync {
-            try executeLocked("DELETE FROM rules WHERE id=?;") { stmt in
-                sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-            }
-        }
-    }
-
-    public func allRules(profile: String? = nil) -> [Rule] {
-        queue.sync { allRulesLocked(profile: profile) }
-    }
-
-    /// Returns the only allowed allow-rule composition: Always plus one
-    /// profile. Calling this for a new profile does not copy or create rules.
-    public func layeredRules(profileName: String) throws -> [Rule] {
-        try queue.sync {
-            guard profileLocked(named: profileName) != nil else {
-                throw StoreError.profileNotFound(profileName)
-            }
-            return layeredRulesLocked(profileName: profileName)
-        }
-    }
-
-    public func activeLayeredRules() -> [Rule] {
         queue.sync {
-            guard let profile = activeProfileLocked() else { return allRulesLocked(profile: Profile.alwaysName) }
-            return layeredRulesLocked(profileName: profile.name)
+            activePolicyStateLocked()
         }
     }
 
-    private func layeredRulesLocked(profileName: String) -> [Rule] {
-        let always = allRulesLocked(profile: Profile.alwaysName)
-        guard profileName != Profile.alwaysName else { return always }
-        return always + allRulesLocked(profile: profileName)
-    }
-
-    private func allRulesLocked(profile: String?) -> [Rule] {
-        var rules: [Rule] = []
-        let sql: String
-        if profile != nil {
-            sql = "SELECT * FROM rules WHERE profile=? ORDER BY priority DESC, created_at DESC;"
-        } else {
-            sql = "SELECT * FROM rules ORDER BY priority DESC, created_at DESC;"
-        }
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        if let profile = profile { sqlite3_bind_text(stmt, 1, profile, -1, SQLITE_TRANSIENT) }
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let r = readRule(stmt) { rules.append(r) }
-        }
-        return rules
-    }
-
-    public func allProfiles() -> [Profile] {
-        queue.sync { allProfilesLocked() }
-    }
-
-    public func profile(named name: String) -> Profile? {
-        queue.sync { profileLocked(named: name) }
-    }
-
-    public func activeProfile() -> Profile? {
-        queue.sync { activeProfileLocked() }
-    }
-
-    public func activeProfileName() -> String {
-        queue.sync { activeProfileLocked()?.name ?? Profile.defaultName }
-    }
-
-    public func createProfile(
-        name: String,
-        mode: AppMode = .alert,
-        icon: String = "shield",
-        blocklistIDs: Set<UUID> = []
-    ) throws -> Profile {
-        let normalizedName = try ProfileNameValidator.normalized(name)
-        return try queue.sync {
-            guard profileLocked(named: normalizedName) == nil else {
-                throw StoreError.profileAlreadyExists(normalizedName)
-            }
-            try validateBlocklistIDsLocked(blocklistIDs)
-            let profile = Profile(name: normalizedName, mode: mode, icon: icon, blocklistIDs: blocklistIDs)
-            try insertProfileLocked(profile)
-            try replaceProfileBlocklistsLocked(profileName: normalizedName, blocklistIDs: blocklistIDs)
-            return profile
-        }
-    }
-
-    public func updateProfile(_ profile: Profile) throws -> Profile {
-        let normalizedName = try ProfileNameValidator.normalized(profile.name)
-        return try queue.sync {
-            guard let current = profileLocked(id: profile.id) else {
-                throw StoreError.profileNotFound(profile.name)
-            }
-            if current.name == Profile.defaultName && normalizedName != current.name {
-                throw StoreError.profileNotFound("the default profile cannot be renamed")
-            }
-            if let duplicate = profileLocked(named: normalizedName), duplicate.id != current.id {
-                throw StoreError.profileAlreadyExists(normalizedName)
-            }
-            try validateBlocklistIDsLocked(profile.blocklistIDs)
-
-            try execLocked("BEGIN IMMEDIATE;")
-            do {
-                if current.name != normalizedName {
-                    try executeLocked("UPDATE rules SET profile=? WHERE profile=?;") { stmt in
-                        sqlite3_bind_text(stmt, 1, normalizedName, -1, SQLITE_TRANSIENT)
-                        sqlite3_bind_text(stmt, 2, current.name, -1, SQLITE_TRANSIENT)
-                    }
-                    try executeLocked("UPDATE profile_network_bindings SET profile_name=? WHERE profile_name=?;") { stmt in
-                        sqlite3_bind_text(stmt, 1, normalizedName, -1, SQLITE_TRANSIENT)
-                        sqlite3_bind_text(stmt, 2, current.name, -1, SQLITE_TRANSIENT)
-                    }
-                    try executeLocked("UPDATE profile_blocklists SET profile_name=? WHERE profile_name=?;") { stmt in
-                        sqlite3_bind_text(stmt, 1, normalizedName, -1, SQLITE_TRANSIENT)
-                        sqlite3_bind_text(stmt, 2, current.name, -1, SQLITE_TRANSIENT)
-                    }
-                }
-                try executeLocked("UPDATE profiles SET name=?,mode=?,icon=? WHERE id=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, normalizedName, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, profile.mode.rawValue, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 3, profile.icon, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 4, profile.id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-                try replaceProfileBlocklistsLocked(profileName: normalizedName, blocklistIDs: profile.blocklistIDs)
-                try syncGlobalBlocklistEnabledLocked()
-                try execLocked("COMMIT;")
-            } catch {
-                try? execLocked("ROLLBACK;")
-                throw error
-            }
-            return Profile(id: profile.id, name: normalizedName, mode: profile.mode, icon: profile.icon,
-                           isActive: current.isActive, blocklistIDs: profile.blocklistIDs)
+    public func listRules() -> [Rule] {
+        queue.sync {
+            listRulesLocked()
         }
     }
 
     @discardableResult
-    public func deleteProfile(name: String) throws -> Profile? {
-        let normalizedName = try ProfileNameValidator.normalized(name)
+    public func saveRule(_ rule: Rule) throws -> PolicyState {
+        try RuleTransportBoundary.validate(rule: rule)
+        if let reason = rule.nameOnlyRejectionReason {
+            throw RuleTransportBoundary.ValidationError.invalidField(field: "processName", reason: reason)
+        }
         return try queue.sync {
-            guard let profile = profileLocked(named: normalizedName) else {
-                throw StoreError.profileNotFound(normalizedName)
-            }
-            guard profile.name != Profile.defaultName else {
-                throw StoreError.cannotDeleteDefaultProfile
-            }
-            guard allProfilesLocked().count > 1 else {
-                throw StoreError.cannotDeleteLastProfile
-            }
-            let replacement = profile.isActive
-                ? (profileLocked(named: Profile.defaultName) ?? allProfilesLocked().first { $0.id != profile.id })
-                : nil
-
-            try execLocked("BEGIN IMMEDIATE;")
+            try exec("BEGIN IMMEDIATE;")
             do {
-                try executeLocked("DELETE FROM rules WHERE profile=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, profile.name, -1, SQLITE_TRANSIENT)
-                }
-                try executeLocked("DELETE FROM profile_blocklists WHERE profile_name=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, profile.name, -1, SQLITE_TRANSIENT)
-                }
-                try executeLocked("DELETE FROM profile_network_bindings WHERE profile_name=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, profile.name, -1, SQLITE_TRANSIENT)
-                }
-                try executeLocked("DELETE FROM profiles WHERE id=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, profile.id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-                if let replacement {
-                    try executeLocked("UPDATE profiles SET is_active=0;") { _ in }
-                    try executeLocked("UPDATE profiles SET is_active=1 WHERE id=?;") { stmt in
-                        sqlite3_bind_text(stmt, 1, replacement.id.uuidString, -1, SQLITE_TRANSIENT)
-                    }
-                }
-                try syncGlobalBlocklistEnabledLocked()
-                try execLocked("COMMIT;")
+                try upsertRuleLocked(rule)
+                _ = try bumpGenerationLocked()
+                try exec("COMMIT;")
+                return activePolicyStateLocked()
             } catch {
-                try? execLocked("ROLLBACK;")
+                _ = try? exec("ROLLBACK;")
                 throw error
             }
-            return replacement
         }
     }
 
     @discardableResult
-    public func setActiveProfile(name: String) throws -> Profile {
-        let normalizedName = try ProfileNameValidator.normalized(name)
-        return try queue.sync {
-            guard let profile = profileLocked(named: normalizedName) else {
-                throw StoreError.profileNotFound(normalizedName)
-            }
-            try execLocked("BEGIN IMMEDIATE;")
-            do {
-                try execLocked("UPDATE profiles SET is_active=0;")
-                try executeLocked("UPDATE profiles SET is_active=1 WHERE id=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, profile.id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-                try syncGlobalBlocklistEnabledLocked()
-                try execLocked("COMMIT;")
-            } catch {
-                try? execLocked("ROLLBACK;")
-                throw error
-            }
-            return Profile(id: profile.id, name: profile.name, mode: profile.mode, icon: profile.icon,
-                           isActive: true, blocklistIDs: profile.blocklistIDs)
-        }
-    }
-
-    public func setProfileMode(name: String, mode: AppMode) throws -> Profile {
-        guard let current = profile(named: name) else { throw StoreError.profileNotFound(name) }
-        var updated = current
-        updated.mode = mode
-        return try updateProfile(updated)
-    }
-
-    /// Legacy callers receive the global enabled flag. Profile-aware callers
-    /// must use `allBlocklists(forProfile:)`, which reads the selection table.
-    public func allBlocklists() -> [BlocklistInfo] {
-        queue.sync { allBlocklistsLocked(selectedIDs: nil) }
-    }
-
-    public func allBlocklists(forProfile profileName: String) throws -> [BlocklistInfo] {
+    public func removeRule(id: UUID) throws -> (removed: Bool, state: PolicyState) {
         try queue.sync {
-            guard profileLocked(named: profileName) != nil else {
-                throw StoreError.profileNotFound(profileName)
-            }
-            return allBlocklistsLocked(selectedIDs: profileBlocklistIDsLocked(profileName: profileName))
-        }
-    }
-
-    /// Replaces everything recorded for one list, in a single transaction, so
-    /// a refresh that fails part way through cannot leave half a list behind.
-    public func replaceBlocklistEntries(blocklistID: UUID, domains: [String]) throws {
-        try queue.sync {
-            try execLocked("BEGIN IMMEDIATE;")
+            try exec("BEGIN IMMEDIATE;")
             do {
-                try executeLocked("DELETE FROM blocklist_entries WHERE blocklist_id=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, blocklistID.uuidString, -1, SQLITE_TRANSIENT)
-                }
                 var stmt: OpaquePointer?
-                defer { if stmt != nil { sqlite3_finalize(stmt) } }
-                let sql = "INSERT OR IGNORE INTO blocklist_entries(blocklist_id, domain) VALUES(?,?);"
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                    throw NSError(domain: "RuleStore", code: 3,
-                                  userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
+                defer { sqlite3_finalize(stmt) }
+                guard sqlite3_prepare_v2(db, "DELETE FROM rules WHERE id=?;", -1, &stmt, nil) == SQLITE_OK else {
+                    throw PolicyStoreError.sqlite(sqliteMessage())
                 }
-                let id = blocklistID.uuidString
-                for domain in domains {
-                    sqlite3_reset(stmt)
-                    sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, domain, -1, SQLITE_TRANSIENT)
-                    let rc = sqlite3_step(stmt)
-                    if rc != SQLITE_DONE && rc != SQLITE_ROW {
-                        throw NSError(domain: "RuleStore", code: 4,
-                                      userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
-                    }
+                bind(stmt, 1, id.uuidString)
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw PolicyStoreError.sqlite(sqliteMessage())
                 }
-                try execLocked("COMMIT;")
+                let changes = sqlite3_changes(db)
+                if changes > 0 {
+                    _ = try bumpGenerationLocked()
+                }
+                try exec("COMMIT;")
+                return (changes > 0, activePolicyStateLocked())
             } catch {
-                try? execLocked("ROLLBACK;")
+                _ = try? exec("ROLLBACK;")
                 throw error
             }
         }
-    }
-
-    /// One bounded page of a list, optionally filtered. The caller's limit is
-    /// clamped here as well as at the transport, because this is the layer that
-    /// knows the query runs against hundreds of thousands of rows.
-    public func blocklistEntries(blocklistID: UUID,
-                                 search: String,
-                                 offset: Int,
-                                 limit: Int) -> (entries: [String], total: Int) {
-        let bounded = min(max(limit, 1), BlocklistEntryQuery.maximumLimit)
-        let start = max(offset, 0)
-        let needle = String(search.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .prefix(BlocklistEntryQuery.maximumSearchLength))
-        return queue.sync {
-            let filtered = !needle.isEmpty
-            // LIKE with an escaped pattern: a name containing % or _ must not
-            // turn into a wildcard search.
-            let escaped = needle
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "%", with: "\\%")
-                .replacingOccurrences(of: "_", with: "\\_")
-            let pattern = "%\(escaped)%"
-            var total = 0
-            var countSQL = "SELECT COUNT(*) FROM blocklist_entries WHERE blocklist_id=?"
-            if filtered { countSQL += " AND domain LIKE ? ESCAPE '\\'" }
-            countSQL += ";"
-            var countStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, countSQL, -1, &countStmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(countStmt, 1, blocklistID.uuidString, -1, SQLITE_TRANSIENT)
-                if filtered { sqlite3_bind_text(countStmt, 2, pattern, -1, SQLITE_TRANSIENT) }
-                if sqlite3_step(countStmt) == SQLITE_ROW {
-                    total = Int(sqlite3_column_int(countStmt, 0))
-                }
-            }
-            if countStmt != nil { sqlite3_finalize(countStmt) }
-
-            var out: [String] = []
-            var sql = "SELECT domain FROM blocklist_entries WHERE blocklist_id=?"
-            if filtered { sql += " AND domain LIKE ? ESCAPE '\\'" }
-            sql += " ORDER BY domain LIMIT ? OFFSET ?;"
-            var stmt: OpaquePointer?
-            defer { if stmt != nil { sqlite3_finalize(stmt) } }
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                return ([], total)
-            }
-            var index: Int32 = 1
-            sqlite3_bind_text(stmt, index, blocklistID.uuidString, -1, SQLITE_TRANSIENT)
-            index += 1
-            if filtered {
-                sqlite3_bind_text(stmt, index, pattern, -1, SQLITE_TRANSIENT)
-                index += 1
-            }
-            sqlite3_bind_int(stmt, index, Int32(bounded))
-            index += 1
-            sqlite3_bind_int(stmt, index, Int32(start))
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let c = sqlite3_column_text(stmt, 0) { out.append(String(cString: c)) }
-            }
-            return (out, total)
-        }
-    }
-
-    public func selectedBlocklistIDs(profileName: String) throws -> Set<UUID> {
-        try queue.sync {
-            guard profileLocked(named: profileName) != nil else {
-                throw StoreError.profileNotFound(profileName)
-            }
-            return profileBlocklistIDsLocked(profileName: profileName)
-        }
-    }
-
-    public func setBlocklistEnabled(
-        id: UUID,
-        profileName: String,
-        enabled: Bool
-    ) throws {
-        try queue.sync {
-            guard profileLocked(named: profileName) != nil else {
-                throw StoreError.profileNotFound(profileName)
-            }
-            guard blocklistExistsLocked(id: id) else { throw StoreError.blocklistNotFound(id) }
-            if enabled {
-                try executeLocked("INSERT OR IGNORE INTO profile_blocklists(profile_name,blocklist_id) VALUES(?,?);") { stmt in
-                    sqlite3_bind_text(stmt, 1, profileName, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-            } else {
-                try executeLocked("DELETE FROM profile_blocklists WHERE profile_name=? AND blocklist_id=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, profileName, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-            }
-            try syncGlobalBlocklistEnabledLocked()
-        }
-    }
-
-    public func setProfileBlocklists(profileName: String, blocklistIDs: Set<UUID>) throws {
-        try queue.sync {
-            guard profileLocked(named: profileName) != nil else {
-                throw StoreError.profileNotFound(profileName)
-            }
-            try validateBlocklistIDsLocked(blocklistIDs)
-            try replaceProfileBlocklistsLocked(profileName: profileName, blocklistIDs: blocklistIDs)
-            try syncGlobalBlocklistEnabledLocked()
-        }
-    }
-
-    public func addCustomBlocklist(
-        name: String,
-        url: String,
-        enabled: Bool = true,
-        profileName: String? = nil,
-        allowLocalhostHTTPForInjectedTest: Bool = false
-    ) throws -> BlocklistInfo {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty, cleanName.utf8.count <= 256 else {
-            throw StoreError.invalidBlocklistName
-        }
-        do {
-            _ = try BlocklistURLValidator.validate(url, allowLocalhostHTTPForInjectedTest: allowLocalhostHTTPForInjectedTest)
-        } catch {
-            throw StoreError.invalidBlocklistURL(error.localizedDescription)
-        }
-        return try queue.sync {
-            if blocklistNamedLocked(cleanName) != nil {
-                throw StoreError.blocklistAlreadyExists(cleanName)
-            }
-            if let profileName, profileLocked(named: profileName) == nil {
-                throw StoreError.profileNotFound(profileName)
-            }
-            let blocklist = BlocklistInfo(name: cleanName, url: url, enabled: enabled)
-            try insertBlocklistLocked(blocklist)
-            if let profileName, enabled {
-                try executeLocked("INSERT INTO profile_blocklists(profile_name,blocklist_id) VALUES(?,?);") { stmt in
-                    sqlite3_bind_text(stmt, 1, profileName, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, blocklist.id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-            }
-            try syncGlobalBlocklistEnabledLocked()
-            return blocklistLocked(id: blocklist.id) ?? blocklist
-        }
-    }
-
-    public func updateBlocklistURL(
-        id: UUID,
-        url: String,
-        allowLocalhostHTTPForInjectedTest: Bool = false
-    ) throws -> BlocklistInfo {
-        do {
-            _ = try BlocklistURLValidator.validate(url, allowLocalhostHTTPForInjectedTest: allowLocalhostHTTPForInjectedTest)
-        } catch {
-            throw StoreError.invalidBlocklistURL(error.localizedDescription)
-        }
-        return try queue.sync {
-            guard var current = blocklistLocked(id: id) else { throw StoreError.blocklistNotFound(id) }
-            try executeLocked("UPDATE blocklists SET url=? WHERE id=?;") { stmt in
-                sqlite3_bind_text(stmt, 1, url, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
-            }
-            current.url = url
-            return current
-        }
-    }
-
-    // MARK: - Hand edits to a blocklist (#97)
-
-    /// What the user changed about this list, on top of whatever its source
-    /// says. Stored beside the list, so a refresh cannot quietly discard it.
-    public func blocklistEdits(id: UUID) -> BlocklistEdits {
-        guard let raw = getSetting(Self.blocklistEditsKey(id)),
-              let data = raw.data(using: .utf8),
-              let edits = try? JSONDecoder().decode(BlocklistEdits.self, from: data) else {
-            return BlocklistEdits()
-        }
-        return edits
-    }
-
-    /// Adds names to a list. They survive every later refresh of its source.
-    @discardableResult
-    public func addBlocklistEntries(id: UUID, domains: [String]) throws -> BlocklistInfo {
-        let names = BlocklistDomain.normaliseAll(domains)
-        guard !names.isEmpty else { throw StoreError.noValidBlocklistEntries }
-        var edits = blocklistEdits(id: id)
-        let namesSet = Set(names)
-        edits.removed.removeAll { namesSet.contains($0) }
-        var addedSet = Set(edits.added)
-        for name in names where addedSet.insert(name).inserted {
-            edits.added.append(name)
-        }
-        guard edits.added.count <= BlocklistEdits.maximumEntries else {
-            throw StoreError.tooManyBlocklistEntries(BlocklistEdits.maximumEntries)
-        }
-        try writeBlocklistEdits(id: id, edits)
-        try insertBlocklistEntries(id: id, domains: names)
-        return try recountBlocklist(id: id)
-    }
-
-    /// Removes names from a list, including one that shipped with the app. The
-    /// name is remembered as removed, so the next refresh does not bring it
-    /// back (#97).
-    @discardableResult
-    public func removeBlocklistEntries(id: UUID, domains: [String]) throws -> BlocklistInfo {
-        let names = BlocklistDomain.normaliseAll(domains)
-        guard !names.isEmpty else { throw StoreError.noValidBlocklistEntries }
-        var edits = blocklistEdits(id: id)
-        let namesSet = Set(names)
-        edits.added.removeAll { namesSet.contains($0) }
-        var removedSet = Set(edits.removed)
-        for name in names where removedSet.insert(name).inserted {
-            edits.removed.append(name)
-        }
-        guard edits.removed.count <= BlocklistEdits.maximumEntries else {
-            throw StoreError.tooManyBlocklistEntries(BlocklistEdits.maximumEntries)
-        }
-        try writeBlocklistEdits(id: id, edits)
-        try deleteBlocklistEntries(id: id, domains: names)
-        return try recountBlocklist(id: id)
-    }
-
-    /// Forgets every hand edit. From the next refresh the list is whatever its
-    /// source says again.
-    public func clearBlocklistEdits(id: UUID) throws {
-        guard blocklist(id: id) != nil else { throw StoreError.blocklistNotFound(id) }
-        try setSetting(Self.blocklistEditsKey(id), "")
-    }
-
-    public func blocklist(id: UUID) -> BlocklistInfo? {
-        queue.sync { blocklistLocked(id: id) }
-    }
-
-    @discardableResult
-    public func renameBlocklist(id: UUID, name: String) throws -> BlocklistInfo {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, clean.utf8.count <= 256 else { throw StoreError.invalidBlocklistName }
-        return try queue.sync {
-            guard var current = blocklistLocked(id: id) else { throw StoreError.blocklistNotFound(id) }
-            if let existing = blocklistNamedLocked(clean), existing.id != id {
-                throw StoreError.blocklistAlreadyExists(clean)
-            }
-            try executeLocked("UPDATE blocklists SET name=? WHERE id=?;") { stmt in
-                sqlite3_bind_text(stmt, 1, clean, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
-            }
-            current.name = clean
-            return current
-        }
-    }
-
-    /// A list with no source: its entries are exactly what the user typed.
-    @discardableResult
-    public func addLocalBlocklist(name: String,
-                                  domains: [String],
-                                  profileName: String? = nil) throws -> BlocklistInfo {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty, cleanName.utf8.count <= 256 else { throw StoreError.invalidBlocklistName }
-        let names = BlocklistDomain.normaliseAll(domains)
-        guard !names.isEmpty else { throw StoreError.noValidBlocklistEntries }
-        guard names.count <= BlocklistEdits.maximumEntries else {
-            throw StoreError.tooManyBlocklistEntries(BlocklistEdits.maximumEntries)
-        }
-        let blocklist: BlocklistInfo = try queue.sync {
-            if blocklistNamedLocked(cleanName) != nil {
-                throw StoreError.blocklistAlreadyExists(cleanName)
-            }
-            if let profileName, profileLocked(named: profileName) == nil {
-                throw StoreError.profileNotFound(profileName)
-            }
-            // No URL. `BlocklistManager` reads that as nothing to download, and
-            // the entries come from the stored edits alone.
-            let created = BlocklistInfo(name: cleanName, url: "", enabled: true,
-                                        lastUpdated: Date(), entryCount: names.count)
-            try insertBlocklistLocked(created)
-            if let profileName {
-                try executeLocked("INSERT INTO profile_blocklists(profile_name,blocklist_id) VALUES(?,?);") { stmt in
-                    sqlite3_bind_text(stmt, 1, profileName, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, created.id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-            }
-            try syncGlobalBlocklistEnabledLocked()
-            return created
-        }
-        try writeBlocklistEdits(id: blocklist.id, BlocklistEdits(added: names))
-        try replaceBlocklistEntries(blocklistID: blocklist.id, domains: names)
-        return try recountBlocklist(id: blocklist.id)
-    }
-
-    private static func blocklistEditsKey(_ id: UUID) -> String {
-        "blocklist_edits_\(id.uuidString)"
-    }
-
-    private func writeBlocklistEdits(id: UUID, _ edits: BlocklistEdits) throws {
-        guard blocklist(id: id) != nil else { throw StoreError.blocklistNotFound(id) }
-        let data = try JSONEncoder().encode(edits)
-        try setSetting(Self.blocklistEditsKey(id), String(decoding: data, as: UTF8.self))
-    }
-
-    private func insertBlocklistEntries(id: UUID, domains: [String]) throws {
-        try queue.sync {
-            for domain in domains {
-                try executeLocked("INSERT OR IGNORE INTO blocklist_entries(blocklist_id, domain) VALUES(?,?);") { stmt in
-                    sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, domain, -1, SQLITE_TRANSIENT)
-                }
-            }
-        }
-    }
-
-    private func deleteBlocklistEntries(id: UUID, domains: [String]) throws {
-        try queue.sync {
-            for domain in domains {
-                try executeLocked("DELETE FROM blocklist_entries WHERE blocklist_id=? AND domain=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, domain, -1, SQLITE_TRANSIENT)
-                }
-            }
-        }
-    }
-
-    /// The stored count follows the stored entries, so the sidebar and the pane
-    /// header cannot disagree with the list they describe.
-    @discardableResult
-    private func recountBlocklist(id: UUID) throws -> BlocklistInfo {
-        try queue.sync {
-            guard var current = blocklistLocked(id: id) else { throw StoreError.blocklistNotFound(id) }
-            var count = 0
-            var stmt: OpaquePointer?
-            defer { if stmt != nil { sqlite3_finalize(stmt) } }
-            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM blocklist_entries WHERE blocklist_id=?;", -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-                if sqlite3_step(stmt) == SQLITE_ROW { count = Int(sqlite3_column_int(stmt, 0)) }
-            }
-            let now = Date()
-            try executeLocked("UPDATE blocklists SET entry_count=?, last_updated=? WHERE id=?;") { stmt in
-                sqlite3_bind_int(stmt, 1, Int32(count))
-                sqlite3_bind_double(stmt, 2, now.timeIntervalSince1970)
-                sqlite3_bind_text(stmt, 3, id.uuidString, -1, SQLITE_TRANSIENT)
-            }
-            current.entryCount = count
-            current.lastUpdated = now
-            return current
-        }
-    }
-
-    public func deleteBlocklist(id: UUID) throws {
-        try queue.sync {
-            guard blocklistExistsLocked(id: id) else { throw StoreError.blocklistNotFound(id) }
-            try execLocked("BEGIN IMMEDIATE;")
-            do {
-                try executeLocked("DELETE FROM profile_blocklists WHERE blocklist_id=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-                try executeLocked("DELETE FROM blocklists WHERE id=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-                }
-                try syncGlobalBlocklistEnabledLocked()
-                try execLocked("COMMIT;")
-            } catch {
-                try? execLocked("ROLLBACK;")
-                throw error
-            }
-        }
-    }
-
-    public func updateBlocklist(_ b: BlocklistInfo) throws {
-        try queue.sync {
-            guard blocklistExistsLocked(id: b.id) else { throw StoreError.blocklistNotFound(b.id) }
-            try executeLocked("UPDATE blocklists SET enabled=?, last_updated=?, entry_count=? WHERE id=?;") { stmt in
-                sqlite3_bind_int(stmt, 1, b.enabled ? 1 : 0)
-                if let d = b.lastUpdated { sqlite3_bind_double(stmt, 2, d.timeIntervalSince1970) } else { sqlite3_bind_null(stmt, 2) }
-                sqlite3_bind_int(stmt, 3, Int32(b.entryCount))
-                sqlite3_bind_text(stmt, 4, b.id.uuidString, -1, SQLITE_TRANSIENT)
-            }
-        }
-    }
-
-    public func bindGatewayMAC(_ rawMAC: String, toProfile profileName: String) throws -> ProfileNetworkBinding {
-        let canonical: String
-        do {
-            canonical = try GatewayMAC.canonical(rawMAC)
-        } catch {
-            throw ProfileValidationError.invalidGatewayMAC(error.localizedDescription)
-        }
-        return try queue.sync {
-            guard profileLocked(named: profileName) != nil else {
-                throw StoreError.profileNotFound(profileName)
-            }
-            let binding = ProfileNetworkBinding(profileName: profileName, gatewayMAC: canonical)
-            try execLocked("BEGIN IMMEDIATE;")
-            do {
-                // One gateway can select only one profile. Rebinding is an
-                // explicit user action, never a side effect of watching it.
-                try executeLocked("DELETE FROM profile_network_bindings WHERE gateway_mac=?;") { stmt in
-                    sqlite3_bind_text(stmt, 1, canonical, -1, SQLITE_TRANSIENT)
-                }
-                try insertNetworkBindingLocked(binding)
-                try execLocked("COMMIT;")
-            } catch {
-                try? execLocked("ROLLBACK;")
-                throw error
-            }
-            return binding
-        }
-    }
-
-    public func unbindGatewayMAC(_ rawMAC: String) throws {
-        let canonical: String
-        do {
-            canonical = try GatewayMAC.canonical(rawMAC)
-        } catch {
-            throw ProfileValidationError.invalidGatewayMAC(error.localizedDescription)
-        }
-        try queue.sync {
-            try executeLocked("DELETE FROM profile_network_bindings WHERE gateway_mac=?;") { stmt in
-                sqlite3_bind_text(stmt, 1, canonical, -1, SQLITE_TRANSIENT)
-            }
-        }
-    }
-
-    public func networkBinding(forGatewayMAC rawMAC: String) -> ProfileNetworkBinding? {
-        guard let canonical = GatewayMAC.normalized(rawMAC) else { return nil }
-        return queue.sync { networkBindingLocked(gatewayMAC: canonical) }
-    }
-
-    public func allNetworkBindings() -> [ProfileNetworkBinding] {
-        queue.sync { allNetworkBindingsLocked() }
-    }
-
-    public func recordConnection(_ c: Connection) throws {
-        let sql = """
-        INSERT OR REPLACE INTO connections(
-            id,pid,process_name,process_path,process_bundle_id,local_port,remote_host,remote_ip,
-            remote_port,direction,status,protocol_name,bytes_in,bytes_out,country,country_code,
-            latitude,longitude,first_seen,last_seen
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
-        """
-        try execute(sql) { stmt in
-            sqlite3_bind_text(stmt, 1, c.id.uuidString, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 2, c.pid)
-            sqlite3_bind_text(stmt, 3, c.processName, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 4, c.processPath, -1, SQLITE_TRANSIENT)
-            bindOpt(stmt, 5, c.processBundleId)
-            sqlite3_bind_int(stmt, 6, Int32(c.localPort))
-            sqlite3_bind_text(stmt, 7, c.remoteHost, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 8, c.remoteIP, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 9, Int32(c.remotePort))
-            sqlite3_bind_text(stmt, 10, c.direction.rawValue, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 11, c.status.rawValue, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 12, c.protocolName, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int64(stmt, 13, c.bytesIn)
-            sqlite3_bind_int64(stmt, 14, c.bytesOut)
-            bindOpt(stmt, 15, c.country)
-            bindOpt(stmt, 16, c.countryCode)
-            if let v = c.latitude { sqlite3_bind_double(stmt, 17, v) } else { sqlite3_bind_null(stmt, 17) }
-            if let v = c.longitude { sqlite3_bind_double(stmt, 18, v) } else { sqlite3_bind_null(stmt, 18) }
-            sqlite3_bind_double(stmt, 19, c.firstSeen.timeIntervalSince1970)
-            sqlite3_bind_double(stmt, 20, c.lastSeen.timeIntervalSince1970)
-        }
-    }
-
-    public func recentConnections(limit: Int = 200, status: Connection.Status? = nil) -> [Connection] {
-        queue.sync {
-            var out: [Connection] = []
-            let sql: String
-            if let s = status {
-                sql = "SELECT * FROM connections WHERE status='\(s.rawValue)' ORDER BY last_seen DESC LIMIT \(limit);"
-            } else {
-                sql = "SELECT * FROM connections ORDER BY last_seen DESC LIMIT \(limit);"
-            }
-            var stmt: OpaquePointer?
-            defer { if stmt != nil { sqlite3_finalize(stmt) } }
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let c = readConn(stmt) { out.append(c) }
-            }
-            return out
-        }
-    }
-
-    public func setSetting(_ key: String, _ value: String) throws {
-        try queue.sync { try setSettingLocked(key, value) }
     }
 
     public func getSetting(_ key: String) -> String? {
         queue.sync { getSettingLocked(key) }
     }
 
-    // MARK: - profile and blocklist helpers
-    private func allProfilesLocked() -> [Profile] {
-        var out: [Profile] = []
+    public func setSetting(_ key: String, value: String) {
+        queue.sync { _ = setSettingLocked(key, value: value) }
+    }
+
+    // MARK: - Locked helpers
+
+    private func activePolicyStateLocked() -> PolicyState {
+        let generation = getSettingLocked(Self.policyGenerationSettingKey).flatMap(UInt64.init) ?? 0
+        let rules = listRulesLocked()
+        return PolicyState(mode: .silentAllow, rules: rules, generation: generation, epoch: sessionEpoch)
+    }
+
+    private func bumpGenerationLocked() throws -> UInt64 {
+        let current = getSettingLocked(Self.policyGenerationSettingKey).flatMap(UInt64.init) ?? 0
+        guard current < UInt64.max else { throw PolicyStoreError.generationExhausted }
+        let next = current + 1
+        guard setSettingLocked(Self.policyGenerationSettingKey, value: String(next)) else {
+            throw PolicyStoreError.sqlite(sqliteMessage())
+        }
+        return next
+    }
+
+    private func upsertRuleLocked(_ r: Rule) throws {
+        let sql = """
+        INSERT OR REPLACE INTO rules (
+            id, process_bundle_id, process_path, process_name,
+            remote_host, remote_ip, remote_port, direction, action,
+            scope, priority, profile, group_name, notes, enabled,
+            temporary, created_at, expires_at, last_used_at, hit_count
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
+        """
         var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,name,mode,icon,is_active FROM profiles ORDER BY name;", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw PolicyStoreError.sqlite(sqliteMessage())
+        }
+        bind(stmt, 1, r.id.uuidString)
+        bind(stmt, 2, r.processBundleId)
+        bind(stmt, 3, r.processPath)
+        bind(stmt, 4, r.processName)
+        bind(stmt, 5, r.remoteHost)
+        bind(stmt, 6, r.remoteIP)
+        if let port = r.remotePort { sqlite3_bind_int(stmt, 7, Int32(port)) } else { sqlite3_bind_null(stmt, 7) }
+        bind(stmt, 8, r.direction.rawValue)
+        bind(stmt, 9, r.action.rawValue)
+        bind(stmt, 10, r.scope.rawValue)
+        sqlite3_bind_int(stmt, 11, Int32(r.priority))
+        bind(stmt, 12, r.profile)
+        bind(stmt, 13, r.groupName)
+        bind(stmt, 14, r.notes)
+        sqlite3_bind_int(stmt, 15, r.enabled ? 1 : 0)
+        sqlite3_bind_int(stmt, 16, r.temporary ? 1 : 0)
+        sqlite3_bind_double(stmt, 17, r.createdAt.timeIntervalSince1970)
+        if let exp = r.expiresAt { sqlite3_bind_double(stmt, 18, exp.timeIntervalSince1970) } else { sqlite3_bind_null(stmt, 18) }
+        if let lu = r.lastUsedAt { sqlite3_bind_double(stmt, 19, lu.timeIntervalSince1970) } else { sqlite3_bind_null(stmt, 19) }
+        sqlite3_bind_int(stmt, 20, Int32(r.hitCount))
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw PolicyStoreError.sqlite(sqliteMessage())
+        }
+    }
+
+    private func listRulesLocked() -> [Rule] {
+        var result: [Rule] = []
+        let sql = """
+        SELECT id, process_bundle_id, process_path, process_name,
+               remote_host, remote_ip, remote_port, direction, action,
+               scope, priority, profile, group_name, notes, enabled,
+               temporary, created_at, expires_at, last_used_at, hit_count
+        FROM rules
+        ORDER BY priority DESC, created_at ASC;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = UUID(uuidString: text(stmt, 0)) ?? UUID()
-            let name = text(stmt, 1)
-            let mode = AppMode(rawValue: text(stmt, 2)) ?? .alert
-            let icon = text(stmt, 3)
-            let active = sqlite3_column_int(stmt, 4) == 1
-            out.append(Profile(id: id, name: name, mode: mode, icon: icon, isActive: active,
-                              blocklistIDs: profileBlocklistIDsLocked(profileName: name)))
-        }
-        return out
-    }
-
-    private func profileLocked(named name: String) -> Profile? {
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,name,mode,icon,is_active FROM profiles WHERE lower(name)=lower(?) LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else { return nil }
-        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return profileFromRow(stmt)
-    }
-
-    private func profileLocked(id: UUID) -> Profile? {
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,name,mode,icon,is_active FROM profiles WHERE id=? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else { return nil }
-        sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return profileFromRow(stmt)
-    }
-
-    private func activeProfileLocked() -> Profile? {
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,name,mode,icon,is_active FROM profiles WHERE is_active=1 ORDER BY name LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else { return nil }
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return profileLocked(named: Profile.defaultName) }
-        return profileFromRow(stmt)
-    }
-
-    private func profileFromRow(_ stmt: OpaquePointer?) -> Profile {
-        let id = UUID(uuidString: text(stmt, 0)) ?? UUID()
-        let name = text(stmt, 1)
-        let mode = AppMode(rawValue: text(stmt, 2)) ?? .alert
-        let icon = text(stmt, 3)
-        let active = sqlite3_column_int(stmt, 4) == 1
-        return Profile(id: id, name: name, mode: mode, icon: icon, isActive: active,
-                       blocklistIDs: profileBlocklistIDsLocked(profileName: name))
-    }
-
-    private func insertProfileLocked(_ profile: Profile) throws {
-        try executeLocked("INSERT INTO profiles(id,name,mode,icon,is_active) VALUES (?,?,?,?,?);") { stmt in
-            sqlite3_bind_text(stmt, 1, profile.id.uuidString, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, profile.name, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 3, profile.mode.rawValue, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 4, profile.icon, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 5, profile.isActive ? 1 : 0)
-        }
-    }
-
-    private func profileBlocklistIDsLocked(profileName: String) -> Set<UUID> {
-        var out: Set<UUID> = []
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT blocklist_id FROM profile_blocklists WHERE profile_name=?;", -1, &stmt, nil) == SQLITE_OK else { return out }
-        sqlite3_bind_text(stmt, 1, profileName, -1, SQLITE_TRANSIENT)
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let id = UUID(uuidString: text(stmt, 0)) { out.insert(id) }
-        }
-        return out
-    }
-
-    private func replaceProfileBlocklistsLocked(profileName: String, blocklistIDs: Set<UUID>) throws {
-        try executeLocked("DELETE FROM profile_blocklists WHERE profile_name=?;") { stmt in
-            sqlite3_bind_text(stmt, 1, profileName, -1, SQLITE_TRANSIENT)
-        }
-        for id in blocklistIDs {
-            try executeLocked("INSERT INTO profile_blocklists(profile_name,blocklist_id) VALUES(?,?);") { stmt in
-                sqlite3_bind_text(stmt, 1, profileName, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
-            }
-        }
-    }
-
-    /// Keeps the legacy global `blocklists.enabled` column equal to the active
-    /// profile's selection, so the existing DNS blocklist loader keeps working
-    /// unchanged while selection becomes per profile. Deny sets compose, so
-    /// any number of them may be selected at once.
-    private func syncGlobalBlocklistEnabledLocked() throws {
-        guard let active = activeProfileLocked() else { return }
-        let selected = profileBlocklistIDsLocked(profileName: active.name)
-        try execLocked("UPDATE blocklists SET enabled=0;")
-        for id in selected {
-            try executeLocked("UPDATE blocklists SET enabled=1 WHERE id=?;") { stmt in
-                sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-            }
-        }
-    }
-
-    private func validateBlocklistIDsLocked(_ ids: Set<UUID>) throws {
-        for id in ids where !blocklistExistsLocked(id: id) {
-            throw StoreError.blocklistNotFound(id)
-        }
-    }
-
-    private func blocklistExistsLocked(id: UUID) -> Bool {
-        blocklistLocked(id: id) != nil
-    }
-
-    private func blocklistLocked(id: UUID) -> BlocklistInfo? {
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,name,url,enabled,last_updated,entry_count FROM blocklists WHERE id=? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else { return nil }
-        sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return blocklistFromRow(stmt)
-    }
-
-    private func blocklistNamedLocked(_ name: String) -> BlocklistInfo? {
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,name,url,enabled,last_updated,entry_count FROM blocklists WHERE lower(name)=lower(?) LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else { return nil }
-        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return blocklistFromRow(stmt)
-    }
-
-    private func blocklistFromRow(_ stmt: OpaquePointer?) -> BlocklistInfo {
-        let id = UUID(uuidString: text(stmt, 0)) ?? UUID()
-        let name = text(stmt, 1)
-        let url = text(stmt, 2)
-        let enabled = sqlite3_column_int(stmt, 3) == 1
-        let last: Date? = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
-        let count = Int(sqlite3_column_int(stmt, 5))
-        return BlocklistInfo(id: id, name: name, url: url, enabled: enabled, lastUpdated: last, entryCount: count)
-    }
-
-    private func allBlocklistsLocked(selectedIDs: Set<UUID>?) -> [BlocklistInfo] {
-        var out: [BlocklistInfo] = []
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,name,url,enabled,last_updated,entry_count FROM blocklists ORDER BY name;", -1, &stmt, nil) == SQLITE_OK else { return [] }
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            var value = blocklistFromRow(stmt)
-            if let selectedIDs { value.enabled = selectedIDs.contains(value.id) }
-            out.append(value)
-        }
-        return out
-    }
-
-    private func insertBlocklistLocked(_ blocklist: BlocklistInfo) throws {
-        try executeLocked("INSERT INTO blocklists(id,name,url,enabled,last_updated,entry_count) VALUES (?,?,?,?,?,?);") { stmt in
-            sqlite3_bind_text(stmt, 1, blocklist.id.uuidString, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, blocklist.name, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 3, blocklist.url, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 4, blocklist.enabled ? 1 : 0)
-            if let d = blocklist.lastUpdated { sqlite3_bind_double(stmt, 5, d.timeIntervalSince1970) } else { sqlite3_bind_null(stmt, 5) }
-            sqlite3_bind_int(stmt, 6, Int32(blocklist.entryCount))
-        }
-    }
-
-    private func insertNetworkBindingLocked(_ binding: ProfileNetworkBinding) throws {
-        try executeLocked("INSERT INTO profile_network_bindings(id,profile_name,gateway_mac,created_at) VALUES(?,?,?,?);") { stmt in
-            sqlite3_bind_text(stmt, 1, binding.id.uuidString, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, binding.profileName, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 3, binding.gatewayMAC, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_double(stmt, 4, binding.createdAt.timeIntervalSince1970)
-        }
-    }
-
-    private func networkBindingLocked(gatewayMAC: String) -> ProfileNetworkBinding? {
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,profile_name,gateway_mac,created_at FROM profile_network_bindings WHERE gateway_mac=? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else { return nil }
-        sqlite3_bind_text(stmt, 1, gatewayMAC, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return ProfileNetworkBinding(
-            id: UUID(uuidString: text(stmt, 0)) ?? UUID(),
-            profileName: text(stmt, 1),
-            gatewayMAC: text(stmt, 2),
-            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
-        )
-    }
-
-    private func allNetworkBindingsLocked() -> [ProfileNetworkBinding] {
-        var out: [ProfileNetworkBinding] = []
-        var stmt: OpaquePointer?
-        defer { if stmt != nil { sqlite3_finalize(stmt) } }
-        guard sqlite3_prepare_v2(db, "SELECT id,profile_name,gateway_mac,created_at FROM profile_network_bindings ORDER BY created_at DESC;", -1, &stmt, nil) == SQLITE_OK else { return [] }
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            out.append(ProfileNetworkBinding(
-                id: UUID(uuidString: text(stmt, 0)) ?? UUID(),
-                profileName: text(stmt, 1),
-                gatewayMAC: text(stmt, 2),
-                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+            guard let idStr = colStr(stmt, 0), let id = UUID(uuidString: idStr) else { continue }
+            let port: Int? = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : Int(sqlite3_column_int(stmt, 6))
+            let exp: Date? = sqlite3_column_type(stmt, 17) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 17))
+            let lu: Date? = sqlite3_column_type(stmt, 18) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 18))
+            result.append(Rule(
+                id: id,
+                processBundleId: colStr(stmt, 1),
+                processPath: colStr(stmt, 2),
+                processName: colStr(stmt, 3),
+                remoteHost: colStr(stmt, 4),
+                remoteIP: colStr(stmt, 5),
+                remotePort: port,
+                direction: RuleDirection(rawValue: colStr(stmt, 7) ?? "outgoing") ?? .outgoing,
+                action: RuleAction(rawValue: colStr(stmt, 8) ?? "deny") ?? .deny,
+                scope: RuleScope(rawValue: colStr(stmt, 9) ?? "domain") ?? .domain,
+                priority: Int(sqlite3_column_int(stmt, 10)),
+                profile: colStr(stmt, 11) ?? Profile.alwaysName,
+                groupName: colStr(stmt, 12),
+                notes: colStr(stmt, 13),
+                enabled: sqlite3_column_int(stmt, 14) != 0,
+                temporary: sqlite3_column_int(stmt, 15) != 0,
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 16)),
+                expiresAt: exp,
+                lastUsedAt: lu,
+                hitCount: Int(sqlite3_column_int(stmt, 19))
             ))
         }
-        return out
+        return result
     }
 
-    // MARK: - helpers
-    private func bindOpt(_ stmt: OpaquePointer?, _ idx: Int32, _ s: String?) {
-        if let s = s { sqlite3_bind_text(stmt, idx, s, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, idx) }
+    private func getSettingLocked(_ key: String) -> String? {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT value FROM settings WHERE key=?;", -1, &stmt, nil) == SQLITE_OK else { return nil }
+        bind(stmt, 1, key)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return colStr(stmt, 0)
     }
-    private func text(_ stmt: OpaquePointer?, _ idx: Int32) -> String {
-        guard let p = sqlite3_column_text(stmt, idx) else { return "" }
-        return String(cString: p)
+
+    private func setSettingLocked(_ key: String, value: String) -> Bool {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?);", -1, &stmt, nil) == SQLITE_OK else {
+            return false
+        }
+        bind(stmt, 1, key)
+        bind(stmt, 2, value)
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
-    private func textOpt(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
-        if sqlite3_column_type(stmt, idx) == SQLITE_NULL { return nil }
-        return text(stmt, idx)
+
+    private func exec(_ sql: String) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        if sqlite3_exec(db, sql, nil, nil, &err) != SQLITE_OK {
+            let msg = err.map { String(cString: $0) } ?? sqliteMessage()
+            sqlite3_free(err)
+            throw PolicyStoreError.sqlite(msg)
+        }
     }
-    private func readRule(_ stmt: OpaquePointer?) -> Rule? {
-        let id = UUID(uuidString: text(stmt, 0)) ?? UUID()
-        let bundleId = textOpt(stmt, 1)
-        let path = textOpt(stmt, 2)
-        let name = textOpt(stmt, 3)
-        let host = textOpt(stmt, 4)
-        let ip = textOpt(stmt, 5)
-        let port: Int? = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : Int(sqlite3_column_int(stmt, 6))
-        let dir = RuleDirection(rawValue: text(stmt, 7)) ?? .outgoing
-        let action = RuleAction(rawValue: text(stmt, 8)) ?? .ask
-        let scope = RuleScope(rawValue: text(stmt, 9)) ?? .domain
-        let priority = Int(sqlite3_column_int(stmt, 10))
-        let profile = text(stmt, 11)
-        let group = textOpt(stmt, 12)
-        let notes = textOpt(stmt, 13)
-        let enabled = sqlite3_column_int(stmt, 14) == 1
-        let temp = sqlite3_column_int(stmt, 15) == 1
-        let created = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 16))
-        let exp: Date? = sqlite3_column_type(stmt, 17) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 17))
-        let last: Date? = sqlite3_column_type(stmt, 18) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 18))
-        let hits = Int(sqlite3_column_int(stmt, 19))
-        return Rule(id: id, processBundleId: bundleId, processPath: path, processName: name, remoteHost: host, remoteIP: ip, remotePort: port, direction: dir, action: action, scope: scope, priority: priority, profile: profile, groupName: group, notes: notes, enabled: enabled, temporary: temp, createdAt: created, expiresAt: exp, lastUsedAt: last, hitCount: hits)
+
+    private func bind(_ stmt: OpaquePointer?, _ idx: Int32, _ val: String?) {
+        if let val {
+            sqlite3_bind_text(stmt, idx, val, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, idx)
+        }
     }
-    private func readConn(_ stmt: OpaquePointer?) -> Connection? {
-        let id = UUID(uuidString: text(stmt, 0)) ?? UUID()
-        let pid = sqlite3_column_int(stmt, 1)
-        let pname = text(stmt, 2)
-        let ppath = text(stmt, 3)
-        let bid = textOpt(stmt, 4)
-        let lp = Int(sqlite3_column_int(stmt, 5))
-        let host = text(stmt, 6)
-        let ip = text(stmt, 7)
-        let rp = Int(sqlite3_column_int(stmt, 8))
-        let dir = RuleDirection(rawValue: text(stmt, 9)) ?? .outgoing
-        let status = Connection.Status(rawValue: text(stmt, 10)) ?? .established
-        let proto = text(stmt, 11)
-        let bin = sqlite3_column_int64(stmt, 12)
-        let bout = sqlite3_column_int64(stmt, 13)
-        let cn = textOpt(stmt, 14)
-        let cc = textOpt(stmt, 15)
-        let lat: Double? = sqlite3_column_type(stmt, 16) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 16)
-        let lon: Double? = sqlite3_column_type(stmt, 17) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 17)
-        let fs = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 18))
-        let ls = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 19))
-        return Connection(id: id, pid: pid, processName: pname, processPath: ppath, processBundleId: bid, localPort: lp, remoteHost: host, remoteIP: ip, remotePort: rp, direction: dir, status: status, protocolName: proto, bytesIn: bin, bytesOut: bout, country: cn, countryCode: cc, latitude: lat, longitude: lon, firstSeen: fs, lastSeen: ls)
+
+    private func colStr(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
+        guard sqlite3_column_type(stmt, idx) != SQLITE_NULL,
+              let ptr = sqlite3_column_text(stmt, idx) else { return nil }
+        return String(cString: ptr)
+    }
+
+    private func sqliteMessage() -> String {
+        db.map { String(cString: sqlite3_errmsg($0)) } ?? "sqlite error"
     }
 }

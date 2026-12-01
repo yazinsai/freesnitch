@@ -140,13 +140,15 @@ struct HelperIdentityHarness {
 
         // The status payload keeps both facts apart on the wire.
         let status = HelperStatus(version: HelperService.runningVersion,
+                                  installedVersion: HelperService.installedVersion,
                                   running: true,
-                                  pfctlActive: false,
-                                  dnsProxyActive: false,
-                                  dnsProxyPort: 53,
+                                  meteringActive: true,
+                                  usageDatabasePath: AppConstants.usageDatabasePath,
+                                  usageDatabaseBytes: 4096,
+                                  mode: .silentAllow,
                                   activeRules: 0,
-                                  blockedToday: 0,
-                                  installedVersion: HelperService.installedVersion)
+                                  policyGeneration: 1,
+                                  policyEpoch: 1)
         do {
             let encoded = try FreeSnitchWireCodec.encode(status)
             let decoded = try FreeSnitchWireCodec.decode(HelperStatus.self, from: encoded)
@@ -156,16 +158,6 @@ struct HelperIdentityHarness {
                             "status round trip lost the installed version: \(decoded.installedVersion ?? "nil")")
         } catch {
             failures.expect(false, "status round trip failed: \(error.localizedDescription)")
-        }
-
-        // A status payload from a helper that predates this split still decodes.
-        let legacy = Data(#"{"version":"0.2.0 (19)","running":true,"pfctlActive":false,"dnsProxyActive":false,"dnsProxyPort":53,"activeRules":0,"blockedToday":0,"mode":"alert"}"#.utf8)
-        do {
-            let decoded = try FreeSnitchWireCodec.decode(HelperStatus.self, from: legacy)
-            failures.expect(decoded.installedVersion == nil,
-                            "a legacy status payload invented an installed version")
-        } catch {
-            failures.expect(false, "a legacy status payload no longer decodes: \(error.localizedDescription)")
         }
 
         // The only supported repair is a kickstart. Never an unregister.
@@ -202,7 +194,7 @@ printf 'helper identity harness: running from %s\n' "$APP/Contents/MacOS/FreeSni
 # The restart path must stay a kickstart. #24 showed that unregistering an
 # enabled helper can remove the service entirely.
 HELPER_SERVICE="$ROOT/Sources/Helper/HelperService.swift"
-GUI_HELPER="$ROOT/Sources/GUI/App/HelperClient.swift"
+GUI_HELPER="$ROOT/Sources/GUI/FreeSnitchApp.swift"
 for forbidden in bootout bootstrap unload "remove(" unregister; do
   if grep -Fq -- "$forbidden" <(awk '
       /func restartForUpdate\(/ { active = 1; depth = 0 }

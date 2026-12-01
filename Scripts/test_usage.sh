@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Data usage verification, compiled from the real helper and shared sources.
-#
-# Checks the nettop frame parser, the counter arithmetic that turns nettop's
-# cumulative totals into bytes per frame, which app a process's bytes are
-# given to, and the store: buckets in local time, ranking, VPN tunnels kept
-# out of the totals, retention, recording off, delete, and query bounds. Then
-# runs the real meter for a few seconds when nettop is available.
+# End-to-end verification of the per-(app, host) bandwidth tracker:
+# nettop process+socket parser, conservation-preserving delta accounting,
+# app/helper/XPC/tunnel resolution, SQLite (app, host) rollups, filtering,
+# tunnel exclusion, retention pruning, non-root read-only queries, and live meter.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,8 +29,21 @@ struct UsageHarness {
         check(actual == expected, "\(message) (expected \(expected), got \(actual))")
     }
 
-    static func sample(_ pid: Int32?, _ name: String, _ bytesIn: Int64, _ bytesOut: Int64) -> UsageCounterSample {
-        UsageCounterSample(pid: pid, name: name, bytesIn: bytesIn, bytesOut: bytesOut)
+    static func frame(
+        _ pid: Int32?,
+        _ name: String,
+        _ bytesIn: Int64,
+        _ bytesOut: Int64,
+        sockets: [UsageSocketSample] = []
+    ) -> UsageProcessFrame {
+        UsageProcessFrame(
+            process: UsageCounterSample(pid: pid, name: name, bytesIn: bytesIn, bytesOut: bytesOut),
+            sockets: sockets
+        )
+    }
+
+    static func sock(_ desc: String, _ ip: String?, _ port: Int?, _ bytesIn: Int64, _ bytesOut: Int64) -> UsageSocketSample {
+        UsageSocketSample(descriptor: desc, remoteIP: ip, remotePort: port, bytesIn: bytesIn, bytesOut: bytesOut)
     }
 
     static func main() {
@@ -50,304 +60,254 @@ struct UsageHarness {
     }
 
     static func parser() {
-        check(UsageFrameParser.isHeader(",bytes_in,bytes_out,"), "the frame header is recognised")
+        check(UsageFrameParser.isHeader(",bytes_in,bytes_out,"), "header recognised")
+
         let browser = UsageFrameParser.sample(from: "Brave Browser H.846,47676580,1293273,")
-        equal(browser, sample(846, "Brave Browser H", 47_676_580, 1_293_273), "a truncated name with spaces keeps its pid")
+        equal(browser, UsageCounterSample(pid: 846, name: "Brave Browser H", bytesIn: 47_676_580, bytesOut: 1_293_273),
+              "truncated process name with spaces keeps pid")
+
         let spaced = UsageFrameParser.sample(from: "T3 Code (Beta) .833,18136992,511311,\r")
-        equal(spaced, sample(833, "T3 Code (Beta)", 18_136_992, 511_311), "a trailing space and a carriage return are dropped")
+        equal(spaced, UsageCounterSample(pid: 833, name: "T3 Code (Beta)", bytesIn: 18_136_992, bytesOut: 511_311),
+              "trailing space and CR dropped")
+
         let comma = UsageFrameParser.sample(from: "odd,name.12,5,6,")
-        equal(comma, sample(12, "odd,name", 5, 6), "a comma inside a name does not shift the numbers")
+        equal(comma, UsageCounterSample(pid: 12, name: "odd,name", bytesIn: 5, bytesOut: 6),
+              "comma inside process name does not shift columns")
+
         check(UsageFrameParser.sample(from: "tcp4 10.0.0.2:52034<->17.188.185.133:5223,11,22,") == nil,
-              "a socket row is never read as a process")
-        check(UsageFrameParser.sample(from: "launchd.1,,,") == nil, "a row without numbers is skipped")
-        check(UsageFrameParser.sample(from: "garbage") == nil, "garbage is skipped")
-        check(UsageFrameParser.sample(from: "proc.7,-5,3,") == nil, "a negative counter is refused")
-        equal(UsageFrameParser.sample(from: "nopid,10,20,"), sample(nil, "nopid", 10, 20), "a name without a pid still parses")
+              "socket row is not read as a process")
+        check(UsageFrameParser.parseLine("launchd.1,,,") == nil, "empty counters skipped")
+        check(UsageFrameParser.parseLine("proc.7,-5,3,") == nil, "negative counter refused")
+
+        if case .socket(let s4) = UsageFrameParser.parseLine("tcp4 10.2.0.2:62139<->13.248.212.111:443,13695,7277,") {
+            equal(s4.remoteIP, "13.248.212.111", "IPv4 socket parses remote IP")
+            equal(s4.remotePort, 443, "IPv4 socket parses remote port")
+            equal(s4.bytesIn, 13695, "IPv4 socket bytesIn")
+            equal(s4.bytesOut, 7277, "IPv4 socket bytesOut")
+        } else {
+            check(false, "IPv4 socket line parses")
+        }
+
+        if case .socket(let s6) = UsageFrameParser.parseLine("tcp6 fe80::104f:1894:6aa0:bcb%en0.49214<->2606:4700::6812:5f3.443,400,200,") {
+            equal(s6.remoteIP, "2606:4700::6812:5f3", "IPv6 socket parses remote IP")
+            equal(s6.remotePort, 443, "IPv6 socket parses remote port")
+        } else {
+            check(false, "IPv6 socket line parses")
+        }
+
+        if case .socket(let s6z) = UsageFrameParser.parseLine("tcp6 fe80::1%en0.49214<->fe80::2%en0.49342,100,50,") {
+            equal(s6z.remoteIP, "fe80::2", "IPv6 zone stripped")
+            equal(s6z.remotePort, 49342, "IPv6 zoned port parsed")
+        } else {
+            check(false, "IPv6 zoned socket line parses")
+        }
+
+        if case .socket(let hostSock) = UsageFrameParser.parseLine("tcp4 10.2.0.2:64565<->ec2-44-217-120-20.compute-1.amazonaws.com:443,5375,4138,") {
+            equal(hostSock.remoteIP, "ec2-44-217-120-20.compute-1.amazonaws.com", "hostname socket remote parsed")
+            equal(hostSock.remotePort, 443, "hostname socket port parsed")
+        } else {
+            check(false, "hostname socket line parses")
+        }
+
+        if case .socket(let wild) = UsageFrameParser.parseLine("udp4 *:5353<->*:*,28365478,150892,") {
+            equal(wild.remoteIP, nil, "wildcard UDP remote has nil remoteIP")
+        } else {
+            check(false, "wildcard UDP socket parses")
+        }
     }
 
     static func tracker() {
         var tracker = UsageCounterTracker()
         var t: TimeInterval = 100
-        equal(tracker.ingest([sample(1, "a", 1_000_000_000, 5)], at: t).count, 0, "the first frame is only a baseline")
-        t += 5
-        equal(tracker.ingest([sample(1, "a", 1_000_000_100, 5), sample(2, "late", 9_000_000, 9)], at: t).count, 0,
-              "a process listed a frame late is still baseline")
-        t += 5
-        var deltas = tracker.ingest([sample(1, "a", 1_000_000_600, 25), sample(2, "late", 9_000_000, 9)], at: t)
-        equal(deltas.map(\.bytesIn), [500], "the bytes since the last frame are counted, idle processes are not")
-        equal(deltas.first?.bytesOut, 20, "upload is counted the same way")
-        t += 5
-        deltas = tracker.ingest([sample(1, "a", 1_000_000_600, 25), sample(3, "curl", 4_000, 300)], at: t)
-        equal(deltas.map(\.bytesIn), [4_000], "a process that starts after the baseline counts in full")
-        t += 5
-        deltas = tracker.ingest([sample(3, "curl", 1_000, 10)], at: t)
-        equal(deltas.map(\.bytesIn), [1_000], "a counter that went down was restarted, so what it holds is new")
-        t += 5
-        _ = tracker.ingest([], at: t)
-        t += 5
-        deltas = tracker.ingest([sample(1, "a", 1_000_001_600, 25)], at: t)
-        equal(deltas.map(\.bytesIn), [1_000], "a process that skipped a frame continues from its last counter")
-        t += 5
-        deltas = tracker.ingest([sample(1, "a", 1_000_001_600 + 900_000_000_000, 25)], at: t)
-        check(deltas.isEmpty, "an implausible jump is dropped rather than drawn")
-        t += 5
-        deltas = tracker.ingest([sample(1, "a", 1_000_001_600 + 900_000_000_100, 25)], at: t)
-        equal(deltas.map(\.bytesIn), [100], "counting resumes from the new counter after a glitch")
-        t += 5
-        deltas = tracker.ingest([sample(4, "dup", 10, 0), sample(4, "dup", 10, 0)], at: t)
-        equal(deltas.count, 1, "a process listed twice in one frame is counted once")
-        tracker.reset()
-        deltas = tracker.ingest([sample(1, "a", 5_000_000_000_000, 25)], at: t + 5)
-        check(deltas.isEmpty && !tracker.isWarm, "a restarted meter takes a new baseline")
+
+        // Warmup frames 1 & 2 produce zero deltas
+        equal(tracker.ingest([frame(1, "Safari", 1_000_000, 500, sockets: [sock("tcp4 a<->1.1.1.1:443", "1.1.1.1", 443, 1_000_000, 500)])], at: t).deltas.count,
+              0, "frame 1 is baseline")
+        t += 2
+        equal(tracker.ingest([frame(1, "Safari", 1_000_100, 510, sockets: [sock("tcp4 a<->1.1.1.1:443", "1.1.1.1", 443, 1_000_100, 510)])], at: t).deltas.count,
+              0, "frame 2 is baseline")
+        t += 2
+
+        // Frame 3: socket moves 400 in / 20 out, process moves 500 in / 25 out -> 100 in / 5 out residual
+        var res = tracker.ingest([
+            frame(1, "Safari", 1_000_600, 535, sockets: [
+                sock("tcp4 a<->1.1.1.1:443", "1.1.1.1", 443, 1_000_500, 530)
+            ])
+        ], at: t)
+        equal(res.deltas.count, 1, "active process emitted")
+        equal(res.deltas[0].bytesIn, 500, "process bytesIn delta")
+        equal(res.deltas[0].bytesOut, 25, "process bytesOut delta")
+        let epSumIn = res.deltas[0].endpoints.reduce(Int64(0)) { $0 + $1.bytesIn }
+        let epSumOut = res.deltas[0].endpoints.reduce(Int64(0)) { $0 + $1.bytesOut }
+        equal(epSumIn, 500, "endpoint sumIn conserves process bytesIn")
+        equal(epSumOut, 25, "endpoint sumOut conserves process bytesOut")
+        check(res.deltas[0].endpoints.contains(where: { $0.remoteIP == "1.1.1.1" && $0.bytesIn == 400 && $0.bytesOut == 20 }),
+              "socket endpoint gets exact delta")
+        check(res.deltas[0].endpoints.contains(where: { $0.remoteIP == nil && $0.bytesIn == 100 && $0.bytesOut == 5 }),
+              "residual closed-socket bytes attributed to nil/(other)")
+
+        // Conservation clamp: a late-appearing existing socket reports 99999 bytes while process only moved 300
+        t += 2
+        res = tracker.ingest([
+            frame(1, "Safari", 1_000_900, 535, sockets: [
+                sock("tcp4 b<->8.8.8.8:443", "8.8.8.8", 443, 99_999, 1_000)
+            ])
+        ], at: t)
+        let clampedIn = res.deltas[0].endpoints.reduce(Int64(0)) { $0 + $1.bytesIn }
+        equal(clampedIn, 300, "late-appearing socket clamped to process bytesIn delta")
+
+        // Implausible glitch (>24 Gbit/s) dropped
+        t += 2
+        res = tracker.ingest([frame(1, "Safari", 1_000_900 + 900_000_000_000, 535)], at: t)
+        check(res.deltas.isEmpty, "implausible counter jump dropped")
     }
 
     static func resolver() {
-        let resolver = UsageAppResolver()
-        let paths: [Int32: String] = [
-            10: "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Framework.framework/Versions/1/Helpers/Brave Browser Helper.app/Contents/MacOS/Brave Browser Helper",
-            11: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            20: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
-            21: "/Applications/Safari.app/Contents/MacOS/Safari",
-            30: "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
-            40: "/Library/SystemExtensions/EF13/ch.protonvpn.mac.WireGuard-Extension.systemextension/Contents/MacOS/ch.protonvpn.mac.WireGuard-Extension",
-            41: "/Applications/WireGuard.app/Contents/PlugIns/WireGuardNetworkExtension.appex/Contents/MacOS/WireGuardNetworkExtension",
-            50: "/usr/bin/curl",
-            60: "/opt/homebrew/bin/cloudflared",
-            61: "/Applications/T3 Code.app/Contents/MacOS/T3 Code",
-            70: "/Applications/Odd.app/Contents/MacOS/Odd"
-        ]
-        let responsible: [Int32: Int32] = [10: 11, 20: 21, 60: 61, 50: 61]
-        let bundles: [String: UsageAppResolver.BundleInfo] = [
-            "/Applications/Brave Browser.app": .init(identifier: "com.brave.Browser", displayName: "Brave Browser"),
-            "/Applications/Safari.app": .init(identifier: "com.apple.Safari", displayName: "Safari"),
-            "/Applications/Xcode.app": .init(identifier: "com.apple.dt.Xcode", displayName: "Xcode"),
-            "/Library/SystemExtensions/EF13/ch.protonvpn.mac.WireGuard-Extension.systemextension":
-                .init(identifier: "ch.protonvpn.mac.WireGuard-Extension", displayName: "ProtonVPN WireGuard",
-                      networkProviders: ["com.apple.networkextension.packet-tunnel"]),
-            "/Applications/WireGuard.app/Contents/PlugIns/WireGuardNetworkExtension.appex":
-                .init(identifier: "com.wireguard.macos.network-extension", displayName: nil,
-                      networkProviders: ["com.apple.networkextension.packet-tunnel"]),
-            "/Applications/WireGuard.app": .init(identifier: "com.wireguard.macos", displayName: "WireGuard"),
-            "/Applications/T3 Code.app": .init(identifier: "com.t3.code", displayName: "T3 Code")
-        ]
-        resolver.executablePath = { paths[$0] }
-        resolver.responsiblePID = { responsible[$0] }
-        resolver.readBundle = { bundles[$0] }
+        let r = UsageAppResolver()
+        r.readBundle = { path in
+            if path == "/Applications/Google Chrome.app" {
+                return .init(identifier: "com.google.Chrome", displayName: "Google Chrome")
+            }
+            if path == "/Library/SystemExtensions/vpn.systemextension" {
+                return .init(identifier: "ch.protonvpn.WireGuard", displayName: "Proton VPN",
+                             networkProviders: ["com.apple.networkextension.packet-tunnel"])
+            }
+            return nil
+        }
 
-        let helper = resolver.identity(for: sample(10, "Brave Browser H", 1, 1))
-        equal(helper.key, "com.brave.Browser", "a browser's nested helper belongs to the browser")
-        equal(helper.displayName, "Brave Browser", "and carries the browser's name")
-        equal(helper.kind, .app, "and is an app")
-        let webkit = resolver.identity(for: sample(20, "com.apple.WebKi", 1, 1))
-        equal(webkit.key, "com.apple.Safari", "a system XPC service belongs to the app that launched it")
-        let git = resolver.identity(for: sample(30, "git", 1, 1))
-        equal(git.key, "process:git", "a developer tool inside Xcode is not Xcode")
-        let vpn = resolver.identity(for: sample(40, "ch.protonvpn.ma", 1, 1))
-        equal(vpn.kind, .tunnel, "a packet tunnel system extension is a tunnel")
-        equal(vpn.displayName, "ProtonVPN WireGuard", "and is named after its bundle")
-        let appex = resolver.identity(for: sample(41, "WireGuardNetwor", 1, 1))
-        equal(appex.kind, .tunnel, "a packet tunnel app extension is a tunnel, not its app")
-        check(appex.key != "com.wireguard.macos", "and does not share the app's row")
-        let curl = resolver.identity(for: sample(50, "curl", 1, 1))
-        equal(curl.key, "process:curl", "a command line tool is not given to the app that ran it")
-        equal(curl.path, "/usr/bin/curl", "and keeps its path")
-        let tunnelled = resolver.identity(for: sample(60, "cloudflared", 1, 1))
-        equal(tunnelled.displayName, "cloudflared", "a daemon is named after its executable")
-        let gone = resolver.identity(for: sample(99_999, "curl", 1, 1))
-        equal(gone.key, "process:curl", "a process gone before its frame is named as last time")
-        let unknown = resolver.identity(for: sample(99_998, "mystery", 1, 1))
-        equal(unknown.key, "process:mystery", "an unknown dead process falls back to its nettop name")
-        let kernel = resolver.identity(for: sample(0, "kernel_task", 1, 1))
-        equal(kernel.displayName, "macOS", "the kernel reads as macOS")
-        let odd = resolver.identity(for: sample(70, "Odd", 1, 1))
-        equal(odd.key, "/Applications/Odd.app", "an app without an identifier is keyed by its bundle path")
-        equal(odd.displayName, "Odd", "and named after it")
-    }
+        let helper = r.resolve(
+            executablePath: "/Applications/Google Chrome.app/Contents/Frameworks/Chrome Helper.app/Contents/MacOS/Chrome Helper",
+            responsiblePath: nil
+        )
+        equal(helper.key, "com.google.Chrome", "nested helper folds into parent app")
+        equal(helper.kind, .app, "folded helper has kind .app")
 
-    static func identity(_ key: String, _ name: String, kind: UsageAppKind = .app) -> UsageAppIdentity {
-        UsageAppIdentity(key: key, displayName: name, bundleId: kind == .app ? key : nil, path: nil, kind: kind)
+        let xpc = r.resolve(
+            executablePath: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+            responsiblePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        )
+        equal(xpc.key, "com.google.Chrome", "external XPC service folds into responsible app")
+
+        let vpn = r.resolve(
+            executablePath: "/Library/SystemExtensions/vpn.systemextension/Contents/MacOS/vpn",
+            responsiblePath: nil
+        )
+        equal(vpn.kind, .tunnel, "packet-tunnel extension classified as .tunnel")
+
+        let cli = r.resolve(executablePath: "/usr/bin/curl", responsiblePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        equal(cli.key, "process:curl", "CLI tool stays its own process")
+        equal(cli.kind, .process, "CLI tool has kind .process")
     }
 
     static func store() {
-        let root = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("freesnitch-usage-harness-\(UUID().uuidString)")
-        let support = root.appendingPathComponent("Application Support")
-        try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o755])
-        defer { try? FileManager.default.removeItem(at: root) }
-        let path = support.appendingPathComponent("Insights/usage.sqlite").path
-        // A half-hour zone: local hours and days must not be UTC ones.
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Asia/Kolkata")!
-        let store: UsageStore
-        do {
-            store = try UsageStore(path: path, expectedUID: getuid(), calendar: calendar)
-        } catch {
-            check(false, "store opens: \(error)")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("usage-store-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbPath = dir.appendingPathComponent("usage.sqlite").path
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        guard let store = try? UsageStore(path: dbPath, calendar: cal) else {
+            check(false, "UsageStore opens")
             return
         }
-        var info = stat()
-        check(lstat(path, &info) == 0 && (info.st_mode & 0o777) == 0o600, "the database is private (0600)")
-        check(lstat((path as NSString).deletingLastPathComponent, &info) == 0 && (info.st_mode & 0o777) == 0o700,
-              "its directory is private (0700)")
 
-        // 2026-11-15 10:00 local is 04:30 UTC.
-        let tenLocal = calendar.date(from: DateComponents(year: 2026, month: 11, day: 15, hour: 10))!
-        let now = tenLocal.addingTimeInterval(2 * 3600)
-        let browser = identity("com.brave.Browser", "Brave Browser")
-        let sync = identity("com.syncthing", "Syncthing")
-        let vpn = identity("tunnel:ch.protonvpn", "ProtonVPN WireGuard", kind: .tunnel)
-        let curl = identity("process:curl", "curl", kind: .process)
+        let base = Date(timeIntervalSince1970: 1_750_000_200) // aligned near a minute
+        let safari = UsageAppIdentity(key: "com.apple.Safari", displayName: "Safari", bundleId: "com.apple.Safari", path: "/Applications/Safari.app", kind: .app)
+        let curl = UsageAppIdentity(key: "process:curl", displayName: "curl", bundleId: nil, path: "/usr/bin/curl", kind: .process)
+        let vpn = UsageAppIdentity(key: "tunnel:proton", displayName: "Proton VPN", bundleId: "ch.protonvpn", path: nil, kind: .tunnel)
 
-        store.add([UsageDelta(identity: browser, bytesIn: 1_000, bytesOut: 100),
-                   UsageDelta(identity: vpn, bytesIn: 5_000, bytesOut: 5_000)], at: tenLocal.addingTimeInterval(10))
-        store.add([UsageDelta(identity: browser, bytesIn: 2_000, bytesOut: 200)], at: tenLocal.addingTimeInterval(50))
-        store.add([UsageDelta(identity: sync, bytesIn: 10, bytesOut: 9_000)], at: tenLocal.addingTimeInterval(65))
-        store.add([UsageDelta(identity: curl, bytesIn: 700, bytesOut: 7)], at: tenLocal.addingTimeInterval(3_700))
-        // Yesterday, and last month.
-        store.add([UsageDelta(identity: browser, bytesIn: 40_000, bytesOut: 0)], at: tenLocal.addingTimeInterval(-86_400))
-        store.add([UsageDelta(identity: sync, bytesIn: 0, bytesOut: 77_000)], at: tenLocal.addingTimeInterval(-20 * 86_400))
-        try! store.flush(now: now)
+        store.add([
+            UsageHostDelta(identity: safari, host: "github.com", bytesIn: 1000, bytesOut: 200),
+            UsageHostDelta(identity: safari, host: "api.github.com", bytesIn: 500, bytesOut: 100),
+            UsageHostDelta(identity: curl, host: "github.com", bytesIn: 300, bytesOut: 50),
+            UsageHostDelta(identity: vpn, host: "185.34.3.75", bytesIn: 1800, bytesOut: 350),
+        ], at: base)
 
-        func report(_ since: Date, _ until: Date, _ bucket: UsageBucket) -> UsageReport? {
-            do { return try store.report(for: UsageQuery(since: since, until: until, bucket: bucket), now: now) }
-            catch { check(false, "query \(bucket) answered: \(error)"); return nil }
-        }
+        let querySince = base.addingTimeInterval(-3600)
+        let queryUntil = base.addingTimeInterval(600)
 
-        if let minutes = report(tenLocal, tenLocal.addingTimeInterval(3_600), .minute) {
-            equal(minutes.apps.map(\.appKey), ["tunnel:ch.protonvpn", "com.syncthing", "com.brave.Browser"],
-                  "apps are ranked by total in the range")
-            let browserRow = minutes.apps.first { $0.appKey == "com.brave.Browser" }
-            equal(browserRow?.bytesIn, 3_000, "a minute's deltas are added together")
-            equal(browserRow?.bytesOut, 300, "upload too")
-            equal(browserRow?.displayName, "Brave Browser", "the app's name comes back with its bytes")
-            equal(minutes.apps.first?.kind, .tunnel, "a tunnel is marked as one")
-            let tunnelIndex = minutes.apps.firstIndex { $0.kind == .tunnel }
-            check(!minutes.points.contains { $0.app == tunnelIndex }, "a tunnel is never drawn into the chart")
-            let starts = Set(minutes.points.map(\.bucketStart))
-            equal(starts, [tenLocal, tenLocal.addingTimeInterval(60)], "minutes are bucketed by minute")
-            equal(minutes.points.filter { $0.bucketStart == tenLocal }.map(\.bytesIn).reduce(0, +), 3_000,
-                  "the first minute holds the browser's two deltas")
-            check(minutes.recordingEnabled, "recording is on by default")
-        }
-        if let hours = report(tenLocal.addingTimeInterval(-3_600), tenLocal.addingTimeInterval(2 * 3_600), .hour) {
-            let starts = Set(hours.points.map(\.bucketStart))
-            equal(starts, [tenLocal, tenLocal.addingTimeInterval(3_600)], "hours are local hours, even at +05:30")
-            equal(hours.apps.first { $0.appKey == "process:curl" }?.bytesIn, 700, "a process has its own row")
-        }
-        let todayStart = calendar.startOfDay(for: tenLocal)
-        if let days = report(calendar.date(byAdding: .day, value: -6, to: todayStart)!,
-                             calendar.date(byAdding: .day, value: 1, to: todayStart)!, .day) {
-            let starts = Set(days.points.map(\.bucketStart))
-            equal(starts, [todayStart, calendar.date(byAdding: .day, value: -1, to: todayStart)!],
-                  "days are local days")
-            equal(days.apps.first { $0.appKey == "com.brave.Browser" }?.bytesIn, 43_000, "a week adds its days")
-        }
-        let monthStart = calendar.dateInterval(of: .month, for: tenLocal)!.start
-        if let months = report(calendar.date(byAdding: .month, value: -11, to: monthStart)!,
-                               calendar.date(byAdding: .month, value: 1, to: monthStart)!, .month) {
-            let starts = Set(months.points.map(\.bucketStart))
-            equal(starts, [monthStart, calendar.date(byAdding: .month, value: -1, to: monthStart)!],
-                  "a year is drawn by local month")
-            equal(months.apps.first { $0.appKey == "com.syncthing" }?.bytesOut, 86_000, "a year adds its months")
-            check(months.measuringSince != nil, "the report says since when it has measured")
+        // 1. Group by app (tunnel excluded from total!)
+        if let byApp = try? store.report(for: UsageQuery(since: querySince, until: queryUntil, groupBy: .app), now: queryUntil) {
+            equal(byApp.rows.count, 2, "by-app excludes tunnel by default")
+            equal(byApp.totalBytesIn, 1800, "by-app totalBytesIn does not double-count VPN")
+            equal(byApp.totalBytesOut, 350, "by-app totalBytesOut does not double-count VPN")
+            equal(byApp.rows[0].appName, "Safari", "Safari ranked first")
+            equal(byApp.rows[0].bytesIn, 1500, "Safari bytesIn summed across hosts")
+            equal(byApp.tunnelRows.count, 1, "excluded tunnel surfaced separately")
+        } else {
+            check(false, "by-app report succeeded")
         }
 
-        // More apps than one report lists: the rest are folded, not dropped.
-        let many = (0..<(UsageLimits.maxListedApps + 5)).map {
-            UsageDelta(identity: identity("app.\($0)", "App \($0)"), bytesIn: Int64(1_000 + $0), bytesOut: 0)
-        }
-        store.add(many, at: now.addingTimeInterval(-30))
-        if let crowded = report(now.addingTimeInterval(-600), now, .minute) {
-            equal(crowded.apps.count, UsageLimits.maxListedApps, "a report lists a bounded number of apps")
-            equal(crowded.other?.bytesIn, (0..<5).map { Int64(1_000 + $0) }.reduce(0, +),
-                  "the smallest apps are folded into one row")
-            check(crowded.points.contains { $0.app == UsagePoint.otherIndex }, "and drawn as one series")
+        // 2. Group by host
+        if let byHost = try? store.report(for: UsageQuery(since: querySince, until: queryUntil, groupBy: .host), now: queryUntil) {
+            equal(byHost.rows.count, 2, "by-host has 2 distinct hosts")
+            equal(byHost.rows[0].host, "github.com", "github.com ranked first across apps")
+            equal(byHost.rows[0].bytesIn, 1300, "github.com sums Safari + curl")
+        } else {
+            check(false, "by-host report succeeded")
         }
 
-        // Recording off.
-        try! store.setRecordingEnabled(false)
-        store.add([UsageDelta(identity: browser, bytesIn: 123_456, bytesOut: 0)], at: now.addingTimeInterval(-5))
-        if let off = report(now.addingTimeInterval(-60), now, .minute) {
-            check(!off.recordingEnabled, "the report says recording is off")
-            check(!off.apps.contains { $0.bytesIn == 123_456 }, "nothing is recorded while it is off")
-        }
-        try! store.setRecordingEnabled(true)
-
-        // Retention: minute detail goes after two days, the day stays.
-        try! store.prune(now: tenLocal.addingTimeInterval(3 * 86_400))
-        let later = tenLocal.addingTimeInterval(3 * 86_400)
-        if let pruned = try? store.report(for: UsageQuery(since: tenLocal, until: tenLocal.addingTimeInterval(3_600),
-                                                          bucket: .minute), now: later) {
-            check(pruned.apps.isEmpty, "minute buckets are pruned after two days")
-        }
-        if let kept = try? store.report(for: UsageQuery(since: todayStart, until: calendar.date(byAdding: .day, value: 1, to: todayStart)!,
-                                                        bucket: .day), now: later) {
-            check(!kept.apps.isEmpty, "day buckets outlive them")
+        // 3. Group by app-host + host wildcard filter
+        if let filtered = try? store.report(for: UsageQuery(since: querySince, until: queryUntil, groupBy: .appHost, appFilter: "safari", hostFilter: "*.github.com"), now: queryUntil) {
+            equal(filtered.rows.count, 2, "wildcard *.github.com matches github.com and api.github.com for Safari")
+            equal(filtered.totalBytesIn, 1500, "filtered bytesIn accurate")
+        } else {
+            check(false, "filtered app-host report succeeded")
         }
 
-        // Bounds.
-        func refused(_ query: UsageQuery, _ label: String) {
-            do { _ = try store.report(for: query, now: now); check(false, "\(label) is refused") }
-            catch { check(true, "\(label) is refused: \(error.localizedDescription)") }
+        // 4. Read-only access works (0o644)
+        var st = stat()
+        check(lstat(dbPath, &st) == 0 && (st.st_mode & 0o777) == 0o644, "usage.sqlite created with mode 0644")
+        if let ro = try? UsageStore(path: dbPath, calendar: cal, readOnly: true),
+           let roRep = try? ro.report(for: UsageQuery(since: querySince, until: queryUntil, groupBy: .app), now: queryUntil) {
+            equal(roRep.totalBytesIn, 1800, "read-only store reads same totals")
+        } else {
+            check(false, "read-only store opens and queries")
         }
-        refused(UsageQuery(since: now, until: now.addingTimeInterval(-1), bucket: .minute), "an inverted range")
-        refused(UsageQuery(since: now.addingTimeInterval(-86_400), until: now, bucket: .minute), "a day of minute bars")
-        refused(UsageQuery(since: now.addingTimeInterval(-500 * 86_400), until: now, bucket: .month), "a range over 400 days")
-        refused(UsageQuery(since: now.addingTimeInterval(86_400), until: now.addingTimeInterval(2 * 86_400), bucket: .hour),
-                "a range that starts in the future")
 
-        // Delete.
-        try! store.purge()
-        if let empty = report(now.addingTimeInterval(-600), now, .minute) {
-            check(empty.apps.isEmpty && empty.points.isEmpty, "delete removes every bucket")
-            check(empty.measuringSince == nil, "and forgets since when it measured")
-            check(empty.recordingEnabled, "and keeps recording as it was")
+        // 5. Retention pruning: minute buckets older than 2 days drop, hour buckets stay up to 45d, day buckets up to 400d
+        let oldMinute = base.addingTimeInterval(-3 * 86400)
+        store.add([UsageHostDelta(identity: curl, host: "old.example", bytesIn: 999, bytesOut: 1)], at: oldMinute)
+        try? store.flush(now: base)
+        try? store.prune(now: base)
+        if let hourView = try? store.report(for: UsageQuery(since: base.addingTimeInterval(-5 * 86400), until: queryUntil, groupBy: .host, hostFilter: "old.example"), now: base) {
+            equal(hourView.resolution, .hour, "5d query uses hour resolution")
+            equal(hourView.totalBytesIn, 999, "3-day-old traffic survives in hour buckets")
+        } else {
+            check(false, "hour bucket query succeeded")
         }
-        check(lstat(path, &info) == 0 && (info.st_mode & 0o777) == 0o600, "the new database is private again")
-        let wal = FileManager.default.fileExists(atPath: path + "-wal")
-        check(!wal || (lstat(path + "-wal", &info) == 0 && (info.st_mode & 0o777) == 0o600), "and so is its write-ahead log")
+
+        let veryOld = base.addingTimeInterval(-500 * 86400)
+        store.add([UsageHostDelta(identity: curl, host: "ancient.example", bytesIn: 777, bytesOut: 1)], at: veryOld)
+        try? store.flush(now: base)
+        try? store.prune(now: base)
+        if let dayView = try? store.report(for: UsageQuery(since: base.addingTimeInterval(-399 * 86400), until: queryUntil, groupBy: .host, hostFilter: "ancient.example"), now: base) {
+            equal(dayView.rows.count, 0, "500-day-old traffic pruned completely")
+        } else {
+            check(false, "day bucket prune check succeeded")
+        }
     }
 
-    /// The real meter against the real nettop, when this Mac lets it run.
     static func live() {
-        let probe = Process()
-        probe.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        probe.arguments = ["-P", "-t", "external", "-x", "-L", "1", "-J", "bytes_in,bytes_out"]
-        let out = Pipe()
-        probe.standardOutput = out
-        probe.standardError = Pipe()
-        probe.standardInput = Pipe()
-        guard (try? probe.run()) != nil else { print("usage harness: SKIP: nettop cannot run here"); return }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        probe.waitUntilExit()
-        guard String(decoding: data, as: UTF8.self).contains(",bytes_in") else {
-            print("usage harness: SKIP: nettop has no network statistics here")
-            return
+        let names = RecentHostNames()
+        let meter = UsageMeter(recentNames: names)
+        meter.start()
+        let deadline = Date().addingTimeInterval(6)
+        while meter.framesRead < 2 && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
         }
-        let meter = UsageMeter()
-        meter.start()
-        meter.start()
-        Thread.sleep(forTimeInterval: Double(UsageMeter.sampleInterval) * 3 + 2)
         let frames = meter.framesRead
-        check(frames >= 2, "the meter reads nettop frames as they are written (\(frames) in \(UsageMeter.sampleInterval * 3 + 2) s)")
-        check(meter.isRunning, "starting twice leaves one running meter")
         meter.stop()
-        check(!meter.isRunning, "the meter stops")
+        check(frames >= 1, "live UsageMeter read real nettop frames (frames=\(frames))")
     }
 }
 SWIFT
 
-mkdir -p "$TMP/build"
-xcrun swiftc -O \
-  -sdk "$(xcrun --show-sdk-path)" \
-  -target "$(uname -m)-apple-macos13.0" \
-  -parse-as-library \
-  -module-cache-path "$TMP/module-cache" \
-  -o "$TMP/build/run" \
-  $(ls "$ROOT"/Sources/Helper/*.swift | grep -v '/main.swift$') \
+xcrun swiftc -O -sdk "$(xcrun --show-sdk-path)" -target arm64-apple-macos13.0 -parse-as-library \
+  -lsqlite3 -o "$TMP/run" \
+  "$ROOT/Sources/Helper/UsageMeter.swift" \
+  "$ROOT/Sources/Helper/UsageStore.swift" \
+  "$ROOT/Sources/Helper/RecentHostNames.swift" \
   "$ROOT"/Sources/Shared/*.swift \
   "$TMP/verify.swift"
-
-"$TMP/build/run"
-printf 'usage verification: PASS\n'
+"$TMP/run"

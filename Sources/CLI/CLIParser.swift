@@ -1,667 +1,364 @@
 import Foundation
 
-struct CLIInvocation {
-    let command: CLICommand
-    let json: Bool
-    let yes: Bool
-    let name: String
+enum CLIExitCode: Int {
+    case success = 0
+    case invalidArgument = 2
+    case helperUnreachable = 3
+    case helperVersionMismatch = 4
+    case operationFailed = 5
 }
 
-enum CLICommand {
-    case help(topic: [String])
-    case version
+struct CLIError: Error {
+    let exitCode: CLIExitCode
+    let code: String
+    let message: String
+    let remediation: String?
+
+    init(_ exitCode: CLIExitCode, code: String? = nil, message: String, remediation: String? = nil) {
+        self.exitCode = exitCode
+        self.code = code ?? Self.defaultCode(for: exitCode)
+        self.message = message
+        self.remediation = remediation
+    }
+
+    private static func defaultCode(for exitCode: CLIExitCode) -> String {
+        switch exitCode {
+        case .success: return "ok"
+        case .invalidArgument: return "invalid_argument"
+        case .helperUnreachable: return "helper_unreachable"
+        case .helperVersionMismatch: return "helper_version_mismatch"
+        case .operationFailed: return "operation_failed"
+        }
+    }
+}
+
+struct UsageOptions: Equatable {
+    var since: Date
+    var until: Date
+    var groupBy: UsageGroupBy = .app
+    var appFilter: String?
+    var hostFilter: String?
+    var top: Int = 20
+    var includeTunnels: Bool = false
+}
+
+struct LiveOptions: Equatable {
+    var appFilter: String?
+    var hostFilter: String?
+    var top: Int = 20
+    var intervalSeconds: Double = 2
+    var once: Bool = false
+}
+
+struct RuleTargetOptions: Equatable {
+    var app: String
+    var host: String
+    var port: Int?
+    var direction: RuleDirection = .outgoing
+}
+
+enum CLICommand: Equatable {
+    case usage(UsageOptions)
+    case live(LiveOptions)
     case status
     case doctor
-    case mode(AppMode)
-    case rules(RulesCommand)
-    case monitor(MonitorCommand)
-    case connections(limit: Int)
-    case traffic(limit: Int)
-    case processes(limit: Int)
-    case blocked(limit: Int)
-    case denied(limit: Int)
-    case blocklists
-    case refreshBlocklists
-    case blocklist(id: String, enabled: Bool)
-    case doh(String)
-    case enforcement(Bool)
-    case pf(PFCommand)
-    case flush
-    case settings(SettingsCommand)
-    /// Parsing lives in AlertsCommandParser, next to the answer model.
-    case alerts(AlertsCommand)
+    case block(RuleTargetOptions)
+    case allow(RuleTargetOptions)
+    case rules
+    case unblock(String)
+    case version
+    case help
 }
 
-enum RulesCommand {
-    case list(RulesListOptions)
-    case show(UUID)
-    case add(Rule)
-    case setEnabled(ids: [UUID], enabled: Bool)
-    case remove(ids: [UUID])
-    case importFile(String)
-    case exportFile(String?)
-}
+struct CLIInvocation: Equatable {
+    let command: CLICommand
+    let json: Bool
 
-struct RulesListOptions {
-    var profile: String?
-    var category: RuleCategory
-    var group: String?
-    var blocklist: String?
-    var search: String?
-    var limit: Int?
-}
-
-enum RuleCategory {
-    case all
-    case active
-    case deny
-    case recentChanges
-    case recentlyUsed
-    case temporary
-    case unapproved
-}
-
-enum MonitorCommand {
-    case connections(Int)
-    case traffic(Int)
-    case processes(Int)
-    case summary(Int)
-    case blocked(Int)
-    case denied(Int)
-}
-
-enum PFCommand {
-    case install
-    case uninstall
-}
-
-enum SettingsCommand {
-    case helper(HelperSettingsCommand)
-    case boolean(key: String, label: String, value: Bool?)
-    case enforcement(Bool?)
-    case mode(AppMode)
-    case doh(String)
-    case dnsStatus
-    case blocklists(refresh: Bool)
-    case blocklist(id: String, enabled: Bool)
-}
-
-enum HelperSettingsCommand {
-    case status
-    case recheck
-    case openLoginItems
-}
-
-private struct TokenCursor {
-    let tokens: [String]
-    var index: Int = 0
-
-    var isAtEnd: Bool { index >= tokens.count }
-
-    mutating func next() -> String? {
-        guard !isAtEnd else { return nil }
-        defer { index += 1 }
-        return tokens[index]
-    }
-
-    mutating func value(for flag: String) throws -> String {
-        guard let value = next(), !value.isEmpty else {
-            throw CLIError(.invalidArgument,
-                           message: "\(flag) requires a value.",
-                           remediation: "Run `freesnitch --help` for usage.")
-        }
-        return value
-    }
-
-    func requireEnd(_ context: String) throws {
-        guard isAtEnd else {
-            throw CLIError(.invalidArgument,
-                           message: "unexpected argument `\(tokens[index])` for \(context).",
-                           remediation: "Run `freesnitch \(context) --help` for usage.")
+    var name: String {
+        switch command {
+        case .usage: return "usage"
+        case .live: return "live"
+        case .status: return "status"
+        case .doctor: return "doctor"
+        case .block: return "block"
+        case .allow: return "allow"
+        case .rules: return "rules"
+        case .unblock: return "unblock"
+        case .version: return "version"
+        case .help: return "help"
         }
     }
 }
 
 enum CLIParser {
-    static func parse(_ rawArguments: [String]) throws -> CLIInvocation {
-        if rawArguments.contains("--version") || rawArguments.contains("-V") {
-            return CLIInvocation(command: .version, json: false, yes: false, name: "version")
-        }
+    static let helpText = """
+    Usage: freesnitch <command> [options]
 
-        let wantsHelp = rawArguments.contains("--help") || rawArguments.contains("-h")
-        let topic = rawArguments.filter { $0 != "--help" && $0 != "-h" && $0 != "--json" && $0 != "--yes" }
-        if wantsHelp {
-            return CLIInvocation(command: .help(topic: topic), json: false, yes: false, name: helpName(topic))
-        }
+    Bandwidth:
+      usage   [--since 1h|24h|7d|30d|YYYY-MM-DD] [--until ...]
+              [--by app|host|app-host] [--app NAME] [--host HOST]
+              [--top N] [--include-tunnels] [--json]
+      live    [--app NAME] [--host HOST] [--top N] [--interval SEC]
+              [--once] [--json]
 
+    Firewall rules (default-allow via Network System Extension):
+      block   <app> <host> [--port N] [--direction out|in|any] [--json]
+      allow   <app> <host> [--port N] [--direction out|in|any] [--json]
+      rules   [--json]
+      unblock <id> [--json]
+
+    Diagnostics:
+      status  [--json]
+      doctor  [--json]
+      version [--json]
+      help
+
+    Examples:
+      freesnitch usage --since 24h --by app-host --top 15
+      freesnitch usage --since 7d --app Safari --by host
+      freesnitch live --app curl
+      freesnitch block curl example.com
+      freesnitch rules
+      freesnitch unblock <id-prefix>
+    """
+
+    static func parse(_ arguments: [String], now: Date = Date(), calendar: Calendar = .current) throws -> CLIInvocation {
         var json = false
-        var yes = false
-        var arguments: [String] = []
-        for argument in rawArguments {
-            switch argument {
-            case "--json": json = true
-            case "--yes": yes = true
-            default: arguments.append(argument)
+        var filtered: [String] = []
+        for arg in arguments {
+            if arg == "--json" {
+                json = true
+            } else {
+                filtered.append(arg)
             }
         }
-        guard let first = arguments.first else {
-            return CLIInvocation(command: .help(topic: []), json: false, yes: false, name: "help")
+        guard let first = filtered.first else {
+            return CLIInvocation(command: .help, json: json)
         }
-
-        let command: CLICommand
+        let rest = Array(filtered.dropFirst())
+        if first == "-h" || first == "--help" || first == "help" || rest.contains("-h") || rest.contains("--help") {
+            return CLIInvocation(command: .help, json: json)
+        }
         switch first {
+        case "version", "--version", "-V":
+            return CLIInvocation(command: .version, json: json)
         case "status":
-            let cursor = TokenCursor(tokens: Array(arguments.dropFirst()))
-            try cursor.requireEnd("status")
-            command = .status
+            try ensureNoExtra(rest, command: "status")
+            return CLIInvocation(command: .status, json: json)
         case "doctor":
-            let cursor = TokenCursor(tokens: Array(arguments.dropFirst()))
-            try cursor.requireEnd("doctor")
-            command = .doctor
-        case "mode":
-            command = .mode(try parseModeCommand(Array(arguments.dropFirst()), context: "mode"))
+            try ensureNoExtra(rest, command: "doctor")
+            return CLIInvocation(command: .doctor, json: json)
         case "rules":
-            command = .rules(try parseRules(Array(arguments.dropFirst())))
-        case "monitor":
-            command = .monitor(try parseMonitor(Array(arguments.dropFirst())))
-        case "connections":
-            command = .connections(limit: try parseLimitOnly(Array(arguments.dropFirst()), context: "connections"))
-        case "traffic":
-            command = .traffic(limit: try parseLimitOnly(Array(arguments.dropFirst()), context: "traffic"))
-        case "processes", "process-usage":
-            command = .processes(limit: try parseLimitOnly(Array(arguments.dropFirst()), context: "processes"))
-        case "blocked":
-            command = .blocked(limit: try parseLimitOnly(Array(arguments.dropFirst()), context: "blocked"))
-        case "denied":
-            command = .denied(limit: try parseLimitOnly(Array(arguments.dropFirst()), context: "denied"))
-        case "blocklists":
-            command = try parseBlocklists(Array(arguments.dropFirst()))
-        case "blocklist":
-            command = try parseBlocklist(Array(arguments.dropFirst()))
-        case "doh":
-            command = .doh(try parseSingleValue(Array(arguments.dropFirst()), context: "doh"))
-        case "enforcement":
-            command = .enforcement(try parseToggleCommand(Array(arguments.dropFirst()), context: "enforcement"))
-        case "pf":
-            command = .pf(try parsePF(Array(arguments.dropFirst())))
-        case "flush":
-            let cursor = TokenCursor(tokens: Array(arguments.dropFirst()))
-            try cursor.requireEnd("flush")
-            command = .flush
-        case "alerts", "alert":
-            command = .alerts(try AlertsCommandParser.parse(Array(arguments.dropFirst())))
-        case "settings":
-            command = .settings(try parseSettings(Array(arguments.dropFirst())))
-        case "helper":
-            command = .settings(.helper(try parseHelperSettings(Array(arguments.dropFirst()))))
+            try ensureNoExtra(rest, command: "rules")
+            return CLIInvocation(command: .rules, json: json)
+        case "usage":
+            return CLIInvocation(command: .usage(try parseUsage(rest, now: now, calendar: calendar)), json: json)
+        case "live":
+            return CLIInvocation(command: .live(try parseLive(rest)), json: json)
+        case "block":
+            return CLIInvocation(command: .block(try parseRuleTarget(rest, command: "block")), json: json)
+        case "allow":
+            return CLIInvocation(command: .allow(try parseRuleTarget(rest, command: "allow")), json: json)
+        case "unblock":
+            guard rest.count == 1, !rest[0].hasPrefix("-") else {
+                throw CLIError(.invalidArgument, message: "Usage: freesnitch unblock <id>")
+            }
+            return CLIInvocation(command: .unblock(rest[0]), json: json)
         default:
             throw CLIError(.invalidArgument,
-                           message: "unknown command `\(first)`.",
-                           remediation: "Run `freesnitch --help` to see the complete command list.")
+                           message: "Unknown command `\(first)`.",
+                           remediation: "Run `freesnitch help` to see available commands.")
         }
-
-        return CLIInvocation(command: command,
-                             json: json,
-                             yes: yes,
-                             name: commandName(for: command))
     }
 
-    private static func parseModeCommand(_ tokens: [String], context: String) throws -> AppMode {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let value = cursor.next() else {
-            throw CLIError(.invalidArgument,
-                           message: "\(context) requires a mode.",
-                           remediation: "Use alert, silent-allow, or silent-deny.")
+    static func parseDateSpec(_ raw: String, now: Date = Date(), calendar: Calendar = .current, isUntil: Bool = false) throws -> Date {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = value.lowercased()
+        if lower == "now" { return now }
+        if lower == "today" {
+            let start = calendar.startOfDay(for: now)
+            return isUntil ? now : start
         }
-        try cursor.requireEnd(context)
-        guard let mode = parseMode(value) else {
-            throw CLIError(.invalidArgument,
-                           message: "invalid mode `\(value)`.",
-                           remediation: "Use alert, silent-allow, or silent-deny.")
-        }
-        return mode
-    }
-
-    private static func parseSingleValue(_ tokens: [String], context: String) throws -> String {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let value = cursor.next(), !value.hasPrefix("-") else {
-            throw CLIError(.invalidArgument,
-                           message: "\(context) requires a value.",
-                           remediation: "Run `freesnitch \(context) --help` for usage.")
-        }
-        try cursor.requireEnd(context)
-        return value
-    }
-
-    private static func parseToggleCommand(_ tokens: [String], context: String) throws -> Bool {
-        let value = try parseSingleValue(tokens, context: context)
-        guard let enabled = parseToggle(value) else {
-            throw CLIError(.invalidArgument,
-                           message: "invalid on/off value `\(value)`.",
-                           remediation: "Use on or off.")
-        }
-        return enabled
-    }
-
-    private static func parseLimitOnly(_ tokens: [String], context: String, defaultLimit: Int = 100) throws -> Int {
-        var cursor = TokenCursor(tokens: tokens)
-        var limit = defaultLimit
-        while let token = cursor.next() {
-            guard token == "--limit" else {
-                throw CLIError(.invalidArgument,
-                               message: "unexpected argument `\(token)` for \(context).",
-                               remediation: "Run `freesnitch \(context) --help` for usage.")
+        if lower == "yesterday" {
+            let startOfToday = calendar.startOfDay(for: now)
+            guard let startOfYesterday = calendar.date(byAdding: .day, value: -1, to: startOfToday) else {
+                throw CLIError(.invalidArgument, message: "Could not compute yesterday's date.")
             }
-            limit = try parseLimit(cursor.value(for: token), context: context)
+            return isUntil ? startOfToday : startOfYesterday
         }
-        return limit
-    }
 
-    private static func parseLimit(_ value: String, context: String) throws -> Int {
-        guard let limit = Int(value), (1...5000).contains(limit) else {
-            throw CLIError(.invalidArgument,
-                           message: "invalid limit `\(value)` for \(context).",
-                           remediation: "Use an integer from 1 through 5000.")
-        }
-        return limit
-    }
-
-    private static func parseRules(_ tokens: [String]) throws -> RulesCommand {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let subcommand = cursor.next() else {
-            throw CLIError(.invalidArgument,
-                           message: "rules requires a subcommand.",
-                           remediation: "Use list, show, add, enable, disable, rm, import, or export.")
-        }
-        switch subcommand {
-        case "list": return .list(try parseRulesList(cursor.remaining()))
-        case "show", "get":
-            let id = try parseUUID(try cursor.value(for: subcommand), context: "rules show")
-            try cursor.requireEnd("rules show")
-            return .show(id)
-        case "add": return .add(try parseRuleAdd(cursor.remaining()))
-        case "enable": return .setEnabled(ids: try parseUUIDs(cursor.remaining(), context: "rules enable"), enabled: true)
-        case "disable": return .setEnabled(ids: try parseUUIDs(cursor.remaining(), context: "rules disable"), enabled: false)
-        case "rm", "remove": return .remove(ids: try parseUUIDs(cursor.remaining(), context: "rules rm"))
-        case "import":
-            guard let path = cursor.next() else {
-                throw CLIError(.invalidArgument, message: "rules import requires a file path.", remediation: "Use `-` to read JSON from standard input.")
+        // Relative duration: 15m, 1h, 24h, 7d, 30d, 2w
+        if lower.count >= 2, let unit = lower.last, let amount = Double(lower.dropLast()), amount > 0 {
+            let seconds: TimeInterval?
+            switch unit {
+            case "s": seconds = amount
+            case "m": seconds = amount * 60
+            case "h": seconds = amount * 3600
+            case "d": seconds = amount * 86400
+            case "w": seconds = amount * 7 * 86400
+            default: seconds = nil
             }
-            try cursor.requireEnd("rules import")
-            return .importFile(path)
-        case "export":
-            var output: String?
-            while let token = cursor.next() {
-                guard token == "--output" || token == "-o" else {
-                    throw CLIError(.invalidArgument, message: "unexpected argument `\(token)` for rules export.", remediation: "Use `--output PATH` or omit it to write JSON to standard output.")
+            if let seconds {
+                return now.addingTimeInterval(-seconds)
+            }
+        }
+
+        // YYYY-MM-DD (local date)
+        let dayFormatter = DateFormatter()
+        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dayFormatter.calendar = calendar
+        dayFormatter.timeZone = calendar.timeZone
+        dayFormatter.dateFormat = "yyyy-MM-dd"
+        if let day = dayFormatter.date(from: value) {
+            if isUntil {
+                return calendar.date(byAdding: .day, value: 1, to: day) ?? day
+            }
+            return day
+        }
+
+        // ISO-8601 timestamp
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: value) { return date }
+        iso.formatOptions = [.withInternetDateTime]
+        if let date = iso.date(from: value) { return date }
+
+        throw CLIError(.invalidArgument,
+                       message: "Invalid time `\(raw)`.",
+                       remediation: "Use a relative window like 1h, 24h, 7d, 30d, today, yesterday, YYYY-MM-DD, or ISO-8601.")
+    }
+
+    private static func parseUsage(_ args: [String], now: Date, calendar: Calendar) throws -> UsageOptions {
+        var since = now.addingTimeInterval(-24 * 3600)
+        var until = now
+        var groupBy: UsageGroupBy = .app
+        var appFilter: String?
+        var hostFilter: String?
+        var top = 20
+        var includeTunnels = false
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--since":
+                let val = try nextValue(args, index: &i, flag: arg)
+                since = try parseDateSpec(val, now: now, calendar: calendar, isUntil: false)
+            case "--until":
+                let val = try nextValue(args, index: &i, flag: arg)
+                until = try parseDateSpec(val, now: now, calendar: calendar, isUntil: true)
+            case "--by":
+                let val = try nextValue(args, index: &i, flag: arg).lowercased()
+                guard let parsed = UsageGroupBy(rawValue: val) else {
+                    throw CLIError(.invalidArgument, message: "Invalid --by value `\(val)`. Expected: app, host, or app-host.")
                 }
-                output = try cursor.value(for: token)
-            }
-            return .exportFile(output)
-        default:
-            throw CLIError(.invalidArgument,
-                           message: "unknown rules subcommand `\(subcommand)`.",
-                           remediation: "Use list, show, add, enable, disable, rm, import, or export.")
-        }
-    }
-
-    private static func parseRulesList(_ tokens: [String]) throws -> RulesListOptions {
-        var cursor = TokenCursor(tokens: tokens)
-        var profile: String?
-        var category: RuleCategory = .all
-        var group: String?
-        var blocklist: String?
-        var search: String?
-        var limit: Int?
-        while let token = cursor.next() {
-            switch token {
-            case "--profile": profile = try cursor.value(for: token)
-            case "--category": category = try parseCategory(cursor.value(for: token))
-            case "--group": group = try cursor.value(for: token)
-            case "--blocklist": blocklist = try cursor.value(for: token)
-            case "--search", "-s": search = try cursor.value(for: token)
-            case "--limit": limit = try parseLimit(cursor.value(for: token), context: "rules list")
+                groupBy = parsed
+            case "--app":
+                appFilter = try nextValue(args, index: &i, flag: arg)
+            case "--host":
+                hostFilter = try nextValue(args, index: &i, flag: arg)
+            case "--top":
+                let val = try nextValue(args, index: &i, flag: arg)
+                guard let n = Int(val), n >= 1, n <= UsageLimits.maxTop else {
+                    throw CLIError(.invalidArgument, message: "Invalid --top value `\(val)`. Expected 1..\(UsageLimits.maxTop).")
+                }
+                top = n
+            case "--include-tunnels":
+                includeTunnels = true
             default:
-                throw CLIError(.invalidArgument,
-                               message: "unexpected argument `\(token)` for rules list.",
-                               remediation: "Run `freesnitch rules list --help` for usage.")
+                throw CLIError(.invalidArgument, message: "Unknown option `\(arg)` for `usage`.")
             }
+            i += 1
         }
-        return RulesListOptions(profile: profile, category: category, group: group, blocklist: blocklist, search: search, limit: limit)
+        guard since < until else {
+            throw CLIError(.invalidArgument, message: "`--since` must be earlier than `--until`.")
+        }
+        return UsageOptions(since: since, until: until, groupBy: groupBy,
+                            appFilter: appFilter, hostFilter: hostFilter,
+                            top: top, includeTunnels: includeTunnels)
     }
 
-    private static func parseCategory(_ value: String) throws -> RuleCategory {
-        switch value.lowercased() {
-        case "all": return .all
-        case "active": return .active
-        case "deny", "denied": return .deny
-        case "recent-changes", "recentchanges": return .recentChanges
-        case "recently-used", "recentlyused": return .recentlyUsed
-        case "temporary": return .temporary
-        case "unapproved", "ask": return .unapproved
-        default:
-            throw CLIError(.invalidArgument,
-                           message: "unknown rule category `\(value)`.",
-                           remediation: "Use all, active, deny, recent-changes, recently-used, temporary, or unapproved.")
+    private static func parseLive(_ args: [String]) throws -> LiveOptions {
+        var options = LiveOptions()
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--app":
+                options.appFilter = try nextValue(args, index: &i, flag: arg)
+            case "--host":
+                options.hostFilter = try nextValue(args, index: &i, flag: arg)
+            case "--top":
+                let val = try nextValue(args, index: &i, flag: arg)
+                guard let n = Int(val), n >= 1, n <= 200 else {
+                    throw CLIError(.invalidArgument, message: "Invalid --top value `\(val)`. Expected 1..200.")
+                }
+                options.top = n
+            case "--interval":
+                let val = try nextValue(args, index: &i, flag: arg)
+                guard let secs = Double(val), secs >= 1, secs <= 60 else {
+                    throw CLIError(.invalidArgument, message: "Invalid --interval value `\(val)`. Expected 1..60 seconds.")
+                }
+                options.intervalSeconds = secs
+            case "--once":
+                options.once = true
+            default:
+                throw CLIError(.invalidArgument, message: "Unknown option `\(arg)` for `live`.")
+            }
+            i += 1
         }
+        return options
     }
 
-    private static func parseRuleAdd(_ tokens: [String]) throws -> Rule {
-        var cursor = TokenCursor(tokens: tokens)
-        var id = UUID()
-        var processBundleId: String?
-        var processPath: String?
-        var processName: String?
-        var remoteHost: String?
-        var remoteIP: String?
-        var remotePort: Int?
+    private static func parseRuleTarget(_ args: [String], command: String) throws -> RuleTargetOptions {
+        var positionals: [String] = []
+        var port: Int?
         var direction: RuleDirection = .outgoing
-        var action: RuleAction = .ask
-        var scope: RuleScope = .domain
-        var scopeExplicit = false
-        var priority = 100
-        var profile = "default"
-        var groupName: String?
-        var notes: String?
-        var enabled = true
-        var temporary = false
-        var expiresAt: Date?
-
-        while let token = cursor.next() {
-            switch token {
-            case "--id": id = try parseUUID(try cursor.value(for: token), context: "rules add --id")
-            case "--process-bundle-id", "--bundle-id": processBundleId = try cursor.value(for: token)
-            case "--process-path": processPath = try cursor.value(for: token)
-            case "--process-name", "--process": processName = try cursor.value(for: token)
-            case "--host", "--remote-host": remoteHost = try cursor.value(for: token)
-            case "--ip", "--remote-ip":
-                let value = try cursor.value(for: token)
-                if let reason = RuleAddressValidator.rejectionReason(forRemoteIP: value) {
-                    throw CLIError(.invalidArgument,
-                                   message: "invalid remote IP `\(value)`: \(reason).",
-                                   remediation: RuleAddressValidator.remediation)
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--port":
+                let val = try nextValue(args, index: &i, flag: arg)
+                guard let p = Int(val), (1...65535).contains(p) else {
+                    throw CLIError(.invalidArgument, message: "Invalid --port `\(val)`. Expected 1..65535.")
                 }
-                remoteIP = value
-            case "--port", "--remote-port":
-                let value = try cursor.value(for: token)
-                guard let port = Int(value), (1...65535).contains(port) else {
-                    throw CLIError(.invalidArgument, message: "invalid remote port `\(value)`.", remediation: "Use an integer from 1 through 65535.")
-                }
-                remotePort = port
+                port = p
             case "--direction":
-                let value = try cursor.value(for: token)
-                guard let parsed = RuleDirection(rawValue: value.lowercased()) else {
-                    throw CLIError(.invalidArgument, message: "invalid direction `\(value)`.", remediation: "Use outgoing, incoming, or any.")
+                let val = try nextValue(args, index: &i, flag: arg).lowercased()
+                switch val {
+                case "out", "outgoing": direction = .outgoing
+                case "in", "incoming": direction = .incoming
+                case "any", "both": direction = .any
+                default:
+                    throw CLIError(.invalidArgument, message: "Invalid --direction `\(val)`. Expected out, in, or any.")
                 }
-                direction = parsed
-            case "--action":
-                let value = try cursor.value(for: token)
-                guard let parsed = RuleAction(rawValue: value.lowercased()) else {
-                    throw CLIError(.invalidArgument, message: "invalid action `\(value)`.", remediation: "Use allow, deny, or ask.")
-                }
-                action = parsed
-            case "--scope":
-                let value = try cursor.value(for: token)
-                guard let parsed = RuleScope(rawValue: value.lowercased()) else {
-                    throw CLIError(.invalidArgument, message: "invalid scope `\(value)`.", remediation: "Use process, domain, ip, port, or any.")
-                }
-                scope = parsed
-                scopeExplicit = true
-            case "--priority":
-                let value = try cursor.value(for: token)
-                guard let parsed = Int(value), (Int.min...Int.max).contains(parsed) else {
-                    throw CLIError(.invalidArgument, message: "invalid priority `\(value)`.", remediation: "Use an integer priority.")
-                }
-                priority = parsed
-            case "--profile": profile = try cursor.value(for: token)
-            case "--group": groupName = try cursor.value(for: token)
-            case "--notes": notes = try cursor.value(for: token)
-            case "--temporary": temporary = true
-            case "--enabled": enabled = true
-            case "--disabled": enabled = false
-            case "--expires-at":
-                let value = try cursor.value(for: token)
-                guard let parsed = CLIJSON.date(value) else {
-                    throw CLIError(.invalidArgument, message: "invalid expiration date `\(value)`.", remediation: "Use an ISO 8601 timestamp, for example 2026-08-13T12:00:00Z.")
-                }
-                expiresAt = parsed
             default:
-                throw CLIError(.invalidArgument,
-                               message: "unexpected argument `\(token)` for rules add.",
-                               remediation: "Run `freesnitch rules add --help` for usage.")
-            }
-        }
-
-        // The matcher never reads the name. A name on its own would read as
-        // "this app" and match every app, so `--process Discord --action deny`
-        // blocked the whole Mac.
-        // An empty identity is no identity: the matcher skips empty fields,
-        // so `--process-path ""` would also match every app.
-        if processBundleId?.isEmpty == true { processBundleId = nil }
-        if processPath?.isEmpty == true { processPath = nil }
-        if processName != nil, processBundleId == nil, processPath == nil {
-            throw CLIError(.invalidArgument,
-                           message: "--process-name only labels a rule; on its own the rule would match every app.",
-                           remediation: "Add --process-path /Applications/App.app/ (the app and its helpers) or --process-bundle-id.")
-        }
-        if !scopeExplicit {
-            if remoteIP != nil { scope = .ip }
-            else if remotePort != nil { scope = .port }
-            else if processBundleId != nil || processPath != nil || processName != nil { scope = .process }
-        }
-        return Rule(id: id,
-                    processBundleId: processBundleId,
-                    processPath: processPath,
-                    processName: processName,
-                    remoteHost: remoteHost,
-                    remoteIP: remoteIP,
-                    remotePort: remotePort,
-                    direction: direction,
-                    action: action,
-                    scope: scope,
-                    priority: priority,
-                    profile: profile.isEmpty ? "default" : profile,
-                    groupName: groupName,
-                    notes: notes,
-                    enabled: enabled,
-                    temporary: temporary,
-                    expiresAt: expiresAt)
-    }
-
-    private static func parseUUID(_ value: String, context: String) throws -> UUID {
-        guard let id = UUID(uuidString: value) else {
-            throw CLIError(.invalidArgument, message: "`\(value)` is not a valid UUID.", remediation: "Use the rule ID printed by `freesnitch rules list`.")
-        }
-        return id
-    }
-
-    private static func parseUUIDs(_ tokens: [String], context: String) throws -> [UUID] {
-        guard !tokens.isEmpty else {
-            throw CLIError(.invalidArgument, message: "\(context) requires at least one rule ID.", remediation: "Use the IDs printed by `freesnitch rules list`. Multiple IDs are allowed.")
-        }
-        return try tokens.map { try parseUUID($0, context: context) }
-    }
-
-    private static func parseMonitor(_ tokens: [String]) throws -> MonitorCommand {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let subcommand = cursor.next() else {
-            throw CLIError(.invalidArgument, message: "monitor requires a view.", remediation: "Use connections, traffic, processes, summary, blocked, or denied.")
-        }
-        let limit = try parseLimitOnly(cursor.remaining(), context: "monitor \(subcommand)", defaultLimit: subcommand == "summary" ? 5 : 100)
-        switch subcommand {
-        case "connections": return .connections(limit)
-        case "traffic": return .traffic(limit)
-        case "processes", "process-usage": return .processes(limit)
-        case "summary": return .summary(limit)
-        case "blocked": return .blocked(limit)
-        case "denied": return .denied(limit)
-        default: throw CLIError(.invalidArgument, message: "unknown monitor view `\(subcommand)`.", remediation: "Use connections, traffic, processes, summary, blocked, or denied.")
-        }
-    }
-
-    private static func parseBlocklists(_ tokens: [String]) throws -> CLICommand {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let value = cursor.next() else {
-            try cursor.requireEnd("blocklists")
-            return .blocklists
-        }
-        guard value == "refresh" else {
-            throw CLIError(.invalidArgument, message: "unknown blocklists subcommand `\(value)`.", remediation: "Use `blocklists` to list or `blocklists refresh` to refresh all.")
-        }
-        try cursor.requireEnd("blocklists refresh")
-        return .refreshBlocklists
-    }
-
-    private static func parseBlocklist(_ tokens: [String]) throws -> CLICommand {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let id = cursor.next(), let value = cursor.next() else {
-            throw CLIError(.invalidArgument, message: "blocklist requires an ID and on/off value.", remediation: "Use `blocklists` to find an ID, then `blocklist ID on` or `blocklist ID off`.")
-        }
-        try cursor.requireEnd("blocklist")
-        guard let enabled = parseToggle(value) else {
-            throw CLIError(.invalidArgument, message: "invalid blocklist state `\(value)`.", remediation: "Use on or off.")
-        }
-        return .blocklist(id: id, enabled: enabled)
-    }
-
-    private static func parsePF(_ tokens: [String]) throws -> PFCommand {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let value = cursor.next() else {
-            throw CLIError(.invalidArgument, message: "pf requires install or uninstall.", remediation: "Use `pf install` or `pf uninstall --yes`.")
-        }
-        try cursor.requireEnd("pf")
-        switch value {
-        case "install": return .install
-        case "uninstall": return .uninstall
-        default: throw CLIError(.invalidArgument, message: "unknown pf operation `\(value)`.", remediation: "Use install or uninstall.")
-        }
-    }
-
-    private static func parseSettings(_ tokens: [String]) throws -> SettingsCommand {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let subcommand = cursor.next() else {
-            throw CLIError(.invalidArgument, message: "settings requires a setting or action.", remediation: "Use helper, speeds, launch-at-login, alerts-all-spaces, enforcement, mode, doh, dns, blocklists, or blocklist.")
-        }
-        switch subcommand {
-        case "helper": return .helper(try parseHelperSettings(cursor.remaining()))
-        case "speeds", "show-speeds": return try parseBooleanSetting(cursor.remaining(), key: AppPreferences.Key.showSpeeds, label: "show speeds")
-        case "launch-at-login": return try parseBooleanSetting(cursor.remaining(), key: "launch-at-login", label: "launch at login")
-        case "alerts-all-spaces": return try parseBooleanSetting(cursor.remaining(), key: AppPreferences.Key.alertsAllSpaces, label: "alerts on all Spaces")
-        case "enforcement":
-            if cursor.isAtEnd { return .enforcement(nil) }
-            return .enforcement(try parseToggleCommand(cursor.remaining(), context: "settings enforcement"))
-        case "mode": return .mode(try parseModeCommand(cursor.remaining(), context: "settings mode"))
-        case "doh": return .doh(try parseSingleValue(cursor.remaining(), context: "settings doh"))
-        case "dns":
-            guard cursor.next() == "status", cursor.isAtEnd else {
-                throw CLIError(.invalidArgument, message: "settings dns only supports status.", remediation: "Use `settings dns status`.")
-            }
-            return .dnsStatus
-        case "blocklists":
-            if cursor.isAtEnd { return .blocklists(refresh: false) }
-            guard cursor.next() == "refresh", cursor.isAtEnd else {
-                throw CLIError(.invalidArgument, message: "settings blocklists only supports list or refresh.", remediation: "Use `settings blocklists` or `settings blocklists refresh`.")
-            }
-            return .blocklists(refresh: true)
-        case "blocklist":
-            guard let id = cursor.next(), let value = cursor.next(), cursor.isAtEnd,
-                  let enabled = parseToggle(value) else {
-                throw CLIError(.invalidArgument, message: "settings blocklist requires an ID and on/off value.", remediation: "Use `settings blocklist ID on` or `settings blocklist ID off`.")
-            }
-            return .blocklist(id: id, enabled: enabled)
-        default:
-            throw CLIError(.invalidArgument, message: "unknown settings action `\(subcommand)`.", remediation: "Run `freesnitch settings --help` for the complete list.")
-        }
-    }
-
-    private static func parseHelperSettings(_ tokens: [String]) throws -> HelperSettingsCommand {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let value = cursor.next() else { return .status }
-        try cursor.requireEnd("helper \(value)")
-        switch value {
-        case "status": return .status
-        case "recheck", "check": return .recheck
-        case "open-login-items", "login-items": return .openLoginItems
-        default: throw CLIError(.invalidArgument, message: "unknown helper action `\(value)`.", remediation: "Use status, recheck, or open-login-items.")
-        }
-    }
-
-    private static func parseBooleanSetting(_ tokens: [String], key: String, label: String) throws -> SettingsCommand {
-        var cursor = TokenCursor(tokens: tokens)
-        guard let value = cursor.next() else { return .boolean(key: key, label: label, value: nil) }
-        try cursor.requireEnd(label)
-        guard let enabled = parseToggle(value) else {
-            throw CLIError(.invalidArgument, message: "invalid state `\(value)` for \(label).", remediation: "Use on or off.")
-        }
-        return .boolean(key: key, label: label, value: enabled)
-    }
-
-    private static func helpName(_ topic: [String]) -> String {
-        topic.isEmpty ? "help" : topic.joined(separator: " ")
-    }
-
-    private static func commandName(for command: CLICommand) -> String {
-        switch command {
-        case .help(let topic): return helpName(topic)
-        case .version: return "version"
-        case .status: return "status"
-        case .doctor: return "doctor"
-        case .mode: return "mode"
-        case .rules(let value):
-            switch value {
-            case .list: return "rules list"
-            case .show: return "rules show"
-            case .add: return "rules add"
-            case .setEnabled(_, let enabled): return enabled ? "rules enable" : "rules disable"
-            case .remove: return "rules rm"
-            case .importFile: return "rules import"
-            case .exportFile: return "rules export"
-            }
-        case .monitor(let value):
-            switch value {
-            case .connections: return "monitor connections"
-            case .traffic: return "monitor traffic"
-            case .processes: return "monitor processes"
-            case .summary: return "monitor summary"
-            case .blocked: return "monitor blocked"
-            case .denied: return "monitor denied"
-            }
-        case .connections: return "connections"
-        case .traffic: return "traffic"
-        case .processes: return "processes"
-        case .blocked: return "blocked"
-        case .denied: return "denied"
-        case .blocklists: return "blocklists"
-        case .refreshBlocklists: return "blocklists refresh"
-        case .blocklist: return "blocklist"
-        case .doh: return "doh"
-        case .enforcement: return "enforcement"
-        case .pf: return "pf"
-        case .flush: return "flush"
-        case .alerts(let value): return AlertsCommandParser.name(for: value)
-        case .settings(let value):
-            switch value {
-            case .helper: return "settings helper"
-            case .boolean(let key, _, _):
-                switch key {
-                case AppPreferences.Key.showSpeeds: return "settings speeds"
-                case AppPreferences.Key.alertsAllSpaces: return "settings alerts-all-spaces"
-                case "launch-at-login": return "settings launch-at-login"
-                default: return "settings \(key)"
+                if arg.hasPrefix("-") {
+                    throw CLIError(.invalidArgument, message: "Unknown option `\(arg)` for `\(command)`.")
                 }
-            case .enforcement: return "settings enforcement"
-            case .mode: return "settings mode"
-            case .doh: return "settings doh"
-            case .dnsStatus: return "settings dns status"
-            case .blocklists(let refresh): return refresh ? "settings blocklists refresh" : "settings blocklists"
-            case .blocklist: return "settings blocklist"
+                positionals.append(arg)
             }
+            i += 1
         }
+        guard positionals.count == 2 else {
+            throw CLIError(.invalidArgument,
+                           message: "Usage: freesnitch \(command) <app> <host> [--port N] [--direction out|in|any]")
+        }
+        return RuleTargetOptions(app: positionals[0], host: positionals[1], port: port, direction: direction)
     }
-}
 
-private extension TokenCursor {
-    func remaining() -> [String] {
-        Array(tokens[index...])
+    private static func nextValue(_ args: [String], index: inout Int, flag: String) throws -> String {
+        guard index + 1 < args.count else {
+            throw CLIError(.invalidArgument, message: "Missing value for `\(flag)`.")
+        }
+        index += 1
+        return args[index]
+    }
+
+    private static func ensureNoExtra(_ args: [String], command: String) throws {
+        guard args.isEmpty else {
+            throw CLIError(.invalidArgument, message: "Unexpected arguments for `\(command)`: \(args.joined(separator: " ")).")
+        }
     }
 }
