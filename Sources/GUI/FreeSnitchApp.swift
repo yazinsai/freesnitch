@@ -52,6 +52,15 @@ final class FreeSnitchHeadlessHost: NSObject, NSApplicationDelegate, OSSystemExt
         @unknown default:
             break
         }
+        let state: String
+        switch mainApp.status {
+        case .enabled: state = "enabled"
+        case .requiresApproval: state = "requires-approval"
+        case .notRegistered: state = "not-registered"
+        case .notFound: state = "not-found"
+        @unknown default: state = "unknown"
+        }
+        AppPreferences.set(state, forKey: AppPreferences.Key.loginItemState)
     }
 
     private func registerHelperIfNeeded() {

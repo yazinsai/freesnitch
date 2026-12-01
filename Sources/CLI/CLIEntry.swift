@@ -175,13 +175,7 @@ struct FreeSnitchCLI {
     }
 
     private static func loginItemStateString() -> String {
-        switch SMAppService.mainApp.status {
-        case .enabled: return "enabled"
-        case .requiresApproval: return "requires-approval"
-        case .notRegistered: return "not-registered"
-        case .notFound: return "not-found"
-        @unknown default: return "unknown"
-        }
+        AppPreferences.string(forKey: AppPreferences.Key.loginItemState) ?? "unknown"
     }
 
     private static func runStatus(json: Bool) async throws {

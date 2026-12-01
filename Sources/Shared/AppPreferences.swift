@@ -6,6 +6,7 @@ public enum AppPreferences {
     public enum Key {
         public static let filterConfigurationState = "PSFilterConfigurationState"
         public static let filterConfigurationDetail = "PSFilterConfigurationDetail"
+        public static let loginItemState = "PSLoginItemState"
     }
 
     public static var defaults: UserDefaults {
