@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import ServiceManagement
 
 struct CLIJSONEnvelope<T: Encodable>: Encodable {
     let ok: Bool
@@ -23,6 +24,7 @@ struct VersionPayload: Encodable {
 struct StatusPayload: Encodable {
     let helper: HelperStatus
     let extensionProbe: ExtensionProbeResult
+    let loginItemStatus: String
 }
 
 struct DoctorCheck: Encodable {
@@ -112,6 +114,7 @@ struct FreeSnitchCLI {
             since: opts.since,
             until: opts.until,
             groupBy: opts.groupBy,
+            sortBy: opts.sortBy,
             appFilter: opts.appFilter,
             hostFilter: opts.hostFilter,
             top: opts.top,
@@ -171,11 +174,22 @@ struct FreeSnitchCLI {
         }
     }
 
+    private static func loginItemStateString() -> String {
+        switch SMAppService.mainApp.status {
+        case .enabled: return "enabled"
+        case .requiresApproval: return "requires-approval"
+        case .notRegistered: return "not-registered"
+        case .notFound: return "not-found"
+        @unknown default: return "unknown"
+        }
+    }
+
     private static func runStatus(json: Bool) async throws {
         let helper = CLIHelperClient()
         let status = try await helper.prepare()
         let ext = ExtensionProbe.read()
-        let payload = StatusPayload(helper: status, extensionProbe: ext)
+        let loginItem = loginItemStateString()
+        let payload = StatusPayload(helper: status, extensionProbe: ext, loginItemStatus: loginItem)
         if json {
             emitJSON(ok: true, command: "status", data: payload, error: nil)
             return
@@ -183,6 +197,7 @@ struct FreeSnitchCLI {
         var lines: [String] = [
             "FreeSnitch status",
             "  Version:      \(status.version)",
+            "  Auto-start:   helper boot daemon (enabled), host app login item (\(loginItem))",
             "  Helper:       running (metering \(status.meteringActive ? "on" : "off"))",
             "  Usage DB:     \(status.usageDatabasePath) (\(CLIFormatter.formatBytes(status.usageDatabaseBytes)))",
             "  Mode:         \(status.mode.rawValue) (\(status.activeRules) active rule\(status.activeRules == 1 ? "" : "s"), gen \(status.policyGeneration))",

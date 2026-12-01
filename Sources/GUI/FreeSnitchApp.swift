@@ -29,12 +29,30 @@ final class FreeSnitchHeadlessHost: NSObject, NSApplicationDelegate, OSSystemExt
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         PSLog.info(PSLog.app, "FreeSnitch headless host starting build=\(AppBundleIdentity.running ?? AppConstants.version)")
+        registerLoginItemIfNeeded()
         registerHelperIfNeeded()
         connectHelper()
         activateSystemExtension()
     }
 
-    // MARK: - Helper lifecycle
+    // MARK: - Helper & Login Item lifecycle
+
+    private func registerLoginItemIfNeeded() {
+        let mainApp = SMAppService.mainApp
+        switch mainApp.status {
+        case .notRegistered, .notFound:
+            do {
+                try mainApp.register()
+                PSLog.info(PSLog.app, "Registered headless FreeSnitch.app as login item (status=\(mainApp.status.rawValue))")
+            } catch {
+                PSLog.error(PSLog.app, "Login item registration failed: \(error.localizedDescription)")
+            }
+        case .enabled, .requiresApproval:
+            break
+        @unknown default:
+            break
+        }
+    }
 
     private func registerHelperIfNeeded() {
         let service = SMAppService.daemon(plistName: "io.isaaclins.freesnitch.helper.plist")

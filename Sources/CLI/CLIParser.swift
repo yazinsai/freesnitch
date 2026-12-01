@@ -36,6 +36,7 @@ struct UsageOptions: Equatable {
     var since: Date
     var until: Date
     var groupBy: UsageGroupBy = .app
+    var sortBy: UsageSortBy = .total
     var appFilter: String?
     var hostFilter: String?
     var top: Int = 20
@@ -96,8 +97,8 @@ enum CLIParser {
 
     Bandwidth:
       usage   [--since 1h|24h|7d|30d|YYYY-MM-DD] [--until ...]
-              [--by app|host|app-host] [--app NAME] [--host HOST]
-              [--top N] [--include-tunnels] [--json]
+              [--by app|host|app-host] [--sort total|out|in]
+              [--app NAME] [--host HOST] [--top N] [--include-tunnels] [--json]
       live    [--app NAME] [--host HOST] [--top N] [--interval SEC]
               [--once] [--json]
 
@@ -232,6 +233,7 @@ enum CLIParser {
         var since = now.addingTimeInterval(-24 * 3600)
         var until = now
         var groupBy: UsageGroupBy = .app
+        var sortBy: UsageSortBy = .total
         var appFilter: String?
         var hostFilter: String?
         var top = 20
@@ -253,6 +255,12 @@ enum CLIParser {
                     throw CLIError(.invalidArgument, message: "Invalid --by value `\(val)`. Expected: app, host, or app-host.")
                 }
                 groupBy = parsed
+            case "--sort":
+                let val = try nextValue(args, index: &i, flag: arg).lowercased()
+                guard let parsed = UsageSortBy(rawValue: val) else {
+                    throw CLIError(.invalidArgument, message: "Invalid --sort value `\(val)`. Expected: total, out, or in.")
+                }
+                sortBy = parsed
             case "--app":
                 appFilter = try nextValue(args, index: &i, flag: arg)
             case "--host":
@@ -273,7 +281,7 @@ enum CLIParser {
         guard since < until else {
             throw CLIError(.invalidArgument, message: "`--since` must be earlier than `--until`.")
         }
-        return UsageOptions(since: since, until: until, groupBy: groupBy,
+        return UsageOptions(since: since, until: until, groupBy: groupBy, sortBy: sortBy,
                             appFilter: appFilter, hostFilter: hostFilter,
                             top: top, includeTunnels: includeTunnels)
     }

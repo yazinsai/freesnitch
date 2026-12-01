@@ -46,6 +46,12 @@ public enum UsageGroupBy: String, Codable, Sendable, CaseIterable {
     case appHost = "app-host"
 }
 
+public enum UsageSortBy: String, Codable, Sendable, CaseIterable {
+    case total
+    case out
+    case `in`
+}
+
 public enum UsageResolution: Int64, Codable, Sendable {
     case minute = 60
     case hour = 3600
@@ -81,6 +87,7 @@ public struct UsageQuery: Codable, Sendable, Hashable {
     public let since: Date
     public let until: Date
     public let groupBy: UsageGroupBy
+    public let sortBy: UsageSortBy
     public let appFilter: String?
     public let hostFilter: String?
     public let top: Int
@@ -90,6 +97,7 @@ public struct UsageQuery: Codable, Sendable, Hashable {
         since: Date,
         until: Date = Date(),
         groupBy: UsageGroupBy = .app,
+        sortBy: UsageSortBy = .total,
         appFilter: String? = nil,
         hostFilter: String? = nil,
         top: Int = 20,
@@ -99,6 +107,7 @@ public struct UsageQuery: Codable, Sendable, Hashable {
         self.since = since
         self.until = until
         self.groupBy = groupBy
+        self.sortBy = sortBy
         self.appFilter = appFilter?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
         self.hostFilter = hostFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nonEmpty
         self.top = top

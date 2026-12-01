@@ -48,7 +48,7 @@ targets:
         CFBundleName: FreeSnitch
         CFBundleDisplayName: FreeSnitch
         CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "37"
+        CFBundleVersion: "38"
         LSMinimumSystemVersion: "13.0"
         LSUIElement: true
         NSHumanReadableCopyright: "© 2026 FreeSnitch contributors. MIT License."

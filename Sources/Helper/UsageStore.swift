@@ -238,8 +238,19 @@ final class UsageStore: @unchecked Sendable {
                 }
             }
 
+            func sortMetric(_ row: UsageRow) -> Int64 {
+                switch query.sortBy {
+                case .total: return row.totalBytes
+                case .out: return row.bytesOut
+                case .in: return row.bytesIn
+                }
+            }
+
             let allMainRows = aggregate(mainRaw, groupBy: query.groupBy)
                 .sorted { lhs, rhs in
+                    let lm = sortMetric(lhs)
+                    let rm = sortMetric(rhs)
+                    if lm != rm { return lm > rm }
                     if lhs.totalBytes != rhs.totalBytes { return lhs.totalBytes > rhs.totalBytes }
                     let lKey = (lhs.appName ?? "") + "\0" + (lhs.host ?? "")
                     let rKey = (rhs.appName ?? "") + "\0" + (rhs.host ?? "")

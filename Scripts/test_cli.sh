@@ -32,10 +32,11 @@ struct CLIHarness {
         let now = Date(timeIntervalSince1970: 1_750_000_000)
 
         // 1. usage command parsing
-        if let inv = try? CLIParser.parse(["usage", "--since", "7d", "--by", "app-host", "--app", "Safari", "--host", "*.apple.com", "--top", "15", "--json"], now: now, calendar: cal),
+        if let inv = try? CLIParser.parse(["usage", "--since", "7d", "--by", "app-host", "--sort", "out", "--app", "Safari", "--host", "*.apple.com", "--top", "15", "--json"], now: now, calendar: cal),
            case .usage(let opts) = inv.command {
             equal(inv.json, true, "--json parsed")
             equal(opts.groupBy, .appHost, "--by app-host parsed")
+            equal(opts.sortBy, .out, "--sort out parsed")
             equal(opts.appFilter, "Safari", "--app parsed")
             equal(opts.hostFilter, "*.apple.com", "--host parsed")
             equal(opts.top, 15, "--top parsed")

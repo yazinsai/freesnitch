@@ -238,11 +238,12 @@ struct UsageHarness {
             check(false, "by-app report succeeded")
         }
 
-        // 2. Group by host
-        if let byHost = try? store.report(for: UsageQuery(since: querySince, until: queryUntil, groupBy: .host), now: queryUntil) {
+        // 2. Group by host + sort by out
+        if let byHost = try? store.report(for: UsageQuery(since: querySince, until: queryUntil, groupBy: .host, sortBy: .out), now: queryUntil) {
             equal(byHost.rows.count, 2, "by-host has 2 distinct hosts")
-            equal(byHost.rows[0].host, "github.com", "github.com ranked first across apps")
+            equal(byHost.rows[0].host, "github.com", "github.com ranked first by outbound bytes")
             equal(byHost.rows[0].bytesIn, 1300, "github.com sums Safari + curl")
+            equal(byHost.rows[0].bytesOut, 250, "github.com sums outbound bytes")
         } else {
             check(false, "by-host report succeeded")
         }
