@@ -1,0 +1,34 @@
+[Unit]
+Description=FreeSnitch passive eBPF bandwidth metering daemon
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/freesnitch daemon --db /var/lib/freesnitch/usage.sqlite --socket /run/freesnitch/freesnitchd.sock
+Restart=on-failure
+RestartSec=3s
+UMask=0022
+LimitMEMLOCK=infinity
+
+StateDirectory=freesnitch
+StateDirectoryMode=0755
+RuntimeDirectory=freesnitch
+RuntimeDirectoryMode=0755
+
+# Minimal capabilities for CO-RE eBPF tracing, AF_PACKET DNS sniffing, and /proc + Docker metadata reads
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_RAW CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/freesnitch /run/freesnitch
+
+[Install]
+WantedBy=multi-user.target
