@@ -25,14 +25,15 @@ type Config struct {
 }
 
 type Daemon struct {
-	cfg      Config
-	started  time.Time
-	store    *store.Store
-	meter    *ebpfmeter.Meter
-	dnsCache *dns.Cache
-	sniffer  *dns.Sniffer
-	resolver *proc.Resolver
-	ipcSrv   *ipc.Server
+	cfg         Config
+	started     time.Time
+	store       *store.Store
+	meter       *ebpfmeter.Meter
+	dnsCache    *dns.Cache
+	sniffer     *dns.Sniffer
+	resolver    *proc.Resolver
+	localFilter *LocalFilter
+	ipcSrv      *ipc.Server
 
 	liveMu      sync.RWMutex
 	latestLive  store.LiveSnapshot
@@ -86,14 +87,17 @@ func Run(ctx context.Context, cfg Config) error {
 		defer sniffer.Close()
 	}
 
+	localFilter := NewLocalFilter()
+
 	d := &Daemon{
-		cfg:      cfg,
-		started:  time.Now(),
-		store:    st,
-		meter:    meter,
-		dnsCache: dnsCache,
-		sniffer:  sniffer,
-		resolver: proc.NewResolver(),
+		cfg:         cfg,
+		started:     time.Now(),
+		store:       st,
+		meter:       meter,
+		dnsCache:    dnsCache,
+		sniffer:     sniffer,
+		resolver:    proc.NewResolver(),
+		localFilter: localFilter,
 		latestLive: store.LiveSnapshot{
 			Timestamp:       time.Now().UTC(),
 			IntervalSeconds: cfg.SampleInterval.Seconds(),
@@ -112,8 +116,8 @@ func Run(ctx context.Context, cfg Config) error {
 		_ = srv.Close(shutCtx)
 	}()
 
-	log.Printf("freesnitchd %s started (pid=%d db=%s sock=%s hooks=%d dns_sniffer=%v)",
-		cfg.Version, os.Getpid(), st.Path(), cfg.SocketPath, len(meter.Hooks()), sniffer != nil && sniffer.Active())
+	log.Printf("freesnitchd %s started (pid=%d db=%s sock=%s hooks=%d dns_sniffer=%v local_bridges=%d)",
+		cfg.Version, os.Getpid(), st.Path(), cfg.SocketPath, len(meter.Hooks()), sniffer != nil && sniffer.Active(), len(localFilter.BridgeSubnets()))
 
 	sampleTicker := time.NewTicker(cfg.SampleInterval)
 	defer sampleTicker.Stop()
@@ -161,7 +165,14 @@ func (d *Daemon) drainLocked(now time.Time) {
 	}
 	folded := make(map[appHostKey]*acc)
 
+	if d.localFilter != nil {
+		d.localFilter.Refresh(now)
+	}
+
 	for _, s := range samples {
+		if d.localFilter != nil && d.localFilter.ShouldIgnore(s.RemoteIP) {
+			continue
+		}
 		id := d.resolver.Resolve(s.PID, s.Comm, now)
 		host := d.dnsCache.Resolve(s.RemoteIP, now)
 		if host == "" {
